@@ -12,6 +12,7 @@ from database.client import ClientRepository, DOCUMENT_LABELS, REQUIRED
 from database.repository import Repository
 from database.search import normalize
 from bot.ui_messages import UIMessageManager
+from database.diagnostics import log_error
 
 logger = logging.getLogger(__name__)
 
@@ -49,13 +50,15 @@ class AvailabilityMiddleware(BaseMiddleware):
         if user:
             try:
                 role = await asyncio.to_thread(self.repository.staff_role,user.id,self.owner_ids)
-            except Exception:
+            except Exception as exc:
+                log_error(logger,'Staff role lookup failed',exc)
                 role = None
             if role in ('owner','manager'):
                 return await handler(event, data)
         try:
             available = await asyncio.to_thread(self.repository.bot_available)
-        except Exception:
+        except Exception as exc:
+            log_error(logger,'Bot availability lookup failed',exc)
             available = False
         if available:
             return await handler(event, data)
@@ -70,6 +73,10 @@ class AvailabilityMiddleware(BaseMiddleware):
 
 def make_router(settings):
     router = Router(name='product')
+    @router.errors()
+    async def unexpected_error(event):
+        log_error(logger,'Telegram update failed',event.exception)
+        raise event.exception
     repository, clients = Repository(), ClientRepository()
     ui = UIMessageManager()
     availability = AvailabilityMiddleware(repository, settings.owner_ids, ui)
@@ -123,11 +130,13 @@ def make_router(settings):
             await run(clients.ready,user)
             return True
         except PermissionError as exc:
+            log_error(logger,'Client readiness rejected',exc,level=logging.WARNING)
             if 'ограничен' in str(exc):
                 await ui.menu(message,str(exc),reply_markup=await contact_keyboard())
             else:
                 await documents(message,user)
-        except ValueError:
+        except ValueError as exc:
+            log_error(logger,'Client documents unavailable',exc,level=logging.WARNING)
             await documents(message,user)
         return False
 
@@ -220,7 +229,8 @@ def make_router(settings):
     async def search(message, user):
         try:
             selection = await run(clients.prepare_selection,user,message.message_id)
-        except PermissionError:
+        except PermissionError as exc:
+            log_error(logger,'Selection access rejected',exc,level=logging.WARNING)
             await access(message,user)
             return
         if not selection:
@@ -266,6 +276,7 @@ def make_router(settings):
                 if await require_ready(message,message.from_user.id):
                     await ui.menu(message,'Доступ готов к активации.',reply_markup=keyboard([[button('Активировать доступ','activate')],[button('Главное меню','home')]]))
             except ValueError as exc:
+                log_error(logger,'Activation link rejected',exc,level=logging.WARNING)
                 await ui.menu(message,str(exc),reply_markup=await contact_keyboard())
             return
         if await run(repository.staff_role,message.from_user.id,settings.owner_ids):
@@ -477,6 +488,7 @@ def make_router(settings):
             else:
                 await home(message)
         except (ValueError,PermissionError,KeyError,TypeError,OverflowError) as exc:
+            log_error(logger,'Telegram action rejected',exc,level=logging.WARNING)
             await ui.menu(message,str(exc) or 'Не удалось выполнить действие.',reply_markup=keyboard([[button('Главное меню','home')]]))
 
     @router.message(F.text)
@@ -509,6 +521,7 @@ def make_router(settings):
             else:
                 await home(message)
         except (ValueError,PermissionError,TypeError) as exc:
+            log_error(logger,'Telegram input rejected',exc,level=logging.WARNING)
             await ui.menu(message,str(exc) or 'Не удалось обработать ответ.',reply_markup=keyboard([[button('Назад','filter:edit')]]))
 
     @router.message()

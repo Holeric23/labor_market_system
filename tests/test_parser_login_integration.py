@@ -14,8 +14,10 @@ from test_product import _csrf, _init_data
 from test_telegram_auth import FakeTelegram
 
 
-def test_panel_to_parser_http_login_resend_2fa_and_private_account(monkeypatch,tmp_path):
+def test_panel_to_parser_http_login_resend_2fa_and_private_account(monkeypatch,tmp_path,caplog):
     import os
+    import logging
+    caplog.set_level(logging.INFO)
     class Client(FakeTelegram):
         require_password=True
         async def send_code_request(self,phone):
@@ -71,3 +73,13 @@ def test_panel_to_parser_http_login_resend_2fa_and_private_account(monkeypatch,t
             assert not (tmp_path/'telegram.session').exists()
     finally:
         server.close()
+    for event in ('Parser login service ready','Parser login panel request',
+                  'Parser login received: action=start','Parser login connected to Telegram',
+                  'Parser login sending code request','delivery=app','delivery=sms',
+                  'Parser login code failed: PhoneCodeInvalidError',
+                  'Parser login password failed: PasswordHashInvalidError',
+                  'Parser login completed: action=password stage=session_present'):
+        assert event in caplog.text
+    for secret in ('+79991234567','fixture-password','offline-fixture-token',
+                   shared_proof(os.environ['DATABASE_URL'])):
+        assert secret not in caplog.text

@@ -37,7 +37,8 @@ class TelegramLogin:
             if set(data) != {'owner','private'} or type(data['private']) is not bool or (data['owner'] is not None and (type(data['owner']) is not int or data['owner'] <= 0)) or (data['private'] and data['owner'] is None):
                 raise ValueError()
             return data
-        except (OSError,ValueError,TypeError):
+        except (OSError,ValueError,TypeError) as exc:
+            logger.warning('Session metadata read failed: %s',type(exc).__name__)
             raise LoginError('Не удалось проверить права на аккаунт парсера.') from None
 
     def _write_metadata(self, data):
@@ -46,7 +47,7 @@ class TelegramLogin:
         try:
             temporary.write_text(json.dumps(data),encoding='utf-8')
             try: temporary.chmod(0o600)
-            except OSError: pass
+            except OSError as exc: logger.warning('Session file operation failed: %s',type(exc).__name__)
             os.replace(temporary,path)
         finally:
             temporary.unlink(missing_ok=True)
@@ -120,13 +121,13 @@ class TelegramLogin:
         if active:
             try:
                 await active['client'].disconnect()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning('Session disconnect failed: %s',type(exc).__name__)
             for suffix in ('','-journal','-wal','-shm'):
                 try:
                     Path(str(active['path'])+suffix).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    logger.warning('Session cleanup failed: %s',type(exc).__name__)
 
     async def _expire(self, marker):
         try:
@@ -169,13 +170,17 @@ class TelegramLogin:
                 client = self._make_client(path)
                 self.active = {'owner':actor,'client':client,'path':path,'phone':phone,'private':bool(private),'stage':'starting','marker':secrets.token_hex(16)}
                 self.expiry_task = asyncio.create_task(self._expire(self.active['marker']))
+                logger.info('Parser login connecting to Telegram')
                 await client.connect()
+                logger.info('Parser login connected to Telegram')
                 if path.exists():
                     try: path.chmod(0o600)
-                    except OSError: pass
+                    except OSError as exc: logger.warning('Session file operation failed: %s',type(exc).__name__)
+                logger.info('Parser login sending code request to Telegram')
                 sent = await client.send_code_request(phone)
                 return self._sent_code(sent)
             except asyncio.CancelledError:
+                logger.warning('Parser login start cancelled')
                 await self._clear()
                 raise
             except Exception as exc:
@@ -184,11 +189,11 @@ class TelegramLogin:
                     await self._clear()
                 elif client:
                     try: await client.disconnect()
-                    except Exception: pass
+                    except Exception as exc: logger.warning('Session disconnect failed: %s',type(exc).__name__)
                 if path:
                     for suffix in ('','-journal','-wal','-shm'):
                         try: Path(str(path)+suffix).unlink(missing_ok=True)
-                        except OSError: pass
+                        except OSError as exc: logger.warning('Session file operation failed: %s',type(exc).__name__)
                 if isinstance(exc,LoginError):
                     raise
                 raise LoginError(self._error(exc)) from None
@@ -205,6 +210,7 @@ class TelegramLogin:
                 raise LoginError(f'Повторный запрос будет доступен через {remaining} сек. Обновите страницу позже.')
             try:
                 from telethon.tl.functions.auth import ResendCodeRequest
+                logger.info('Parser login resending code request to Telegram')
                 sent = await self.active['client'](ResendCodeRequest(
                     self.active['phone'],self.active['code_hash']))
                 return self._sent_code(sent)
@@ -243,11 +249,12 @@ class TelegramLogin:
         except FileExistsError:
             await self._clear()
             raise LoginError('Файл сессии уже появился; существующая сессия сохранена.') from None
-        except Exception:
+        except Exception as exc:
+            logger.warning('Parser login save failed: %s',type(exc).__name__)
             await self._clear()
             raise LoginError('Не удалось сохранить сессию парсера. Проверьте доступ к папке state.') from None
         try: active['path'].unlink(missing_ok=True)
-        except OSError: pass
+        except OSError as exc: logger.warning('Session file operation failed: %s',type(exc).__name__)
         self.active = None
         self.checked = {'authorized':True}
         if self.expiry_task:
@@ -274,7 +281,8 @@ class TelegramLogin:
                         await client.disconnect()
             except SessionBusyError as exc:
                 raise LoginError(str(exc)) from None
-            except Exception:
+            except Exception as exc:
+                logger.warning('Parser login check failed: %s',type(exc).__name__)
                 self.checked = None
                 raise LoginError('Не удалось проверить аккаунт. Проверьте соединение с Telegram.') from None
             return {'stage':'session_present','checked':self.checked}
@@ -304,7 +312,8 @@ class TelegramLogin:
                         Path(str(self.session_file)+suffix).unlink(missing_ok=True)
             except SessionBusyError as exc:
                 raise LoginError(str(exc)) from None
-            except OSError:
+            except OSError as exc:
+                logger.warning('Session removal failed: %s',type(exc).__name__)
                 raise LoginError('Не удалось отключить аккаунт. Проверьте доступ к папке state.') from None
             self.checked = None
             return {'stage':'idle'}
@@ -328,8 +337,10 @@ class TelegramLogin:
             except Exception as exc:
                 name = type(exc).__name__
                 if name == 'SessionPasswordNeededError':
+                    logger.info('Parser login requires two-factor password')
                     self.active['stage'] = 'password'
                     return {'stage':'password'}
+                logger.warning('Parser login code failed: %s',name)
                 message = self._error(exc)
                 if name == 'PhoneCodeExpiredError': await self._clear()
                 raise LoginError(message) from None
@@ -350,6 +361,7 @@ class TelegramLogin:
                 await self._clear()
                 raise
             except Exception as exc:
+                logger.warning('Parser login password failed: %s',type(exc).__name__)
                 raise LoginError(self._error(exc)) from None
 
     async def cancel(self, actor):

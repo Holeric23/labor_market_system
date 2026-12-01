@@ -1,5 +1,6 @@
 """Mini App: owner-only administration, with no public vacancy catalogue."""
 import secrets
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -17,10 +18,12 @@ from bot.miniapp import sessions, parser_auth
 from bot.miniapp.telegram_auth import TelegramAdminAuth
 from database.repository import Repository
 from database import collection
+from database.diagnostics import log_error
 from database.client import ClientRepository, DOCUMENT_LABELS
 
 HERE = Path(__file__).parent
 COOKIE = 'market_admin_session'
+logger = logging.getLogger(__name__)
 
 
 def create_app(settings):
@@ -64,6 +67,26 @@ def create_app(settings):
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
         response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.middleware('http')
+    async def login_diagnostics(request, call_next):
+        # Match known paths only; never log query strings, forms or cookies.
+        paths = {'/parser/telegram', *(f'/parser/telegram/{action}' for action in
+                 ('start','resend','code','password','cancel','check','privacy','remove'))}
+        is_login = request.url.path in paths
+        if is_login:
+            logger.info('Parser login panel request: path=%s',request.url.path)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            log_error(logger,'Admin request failed',exc)
+            raise
+        if is_login:
+            logger.info('Parser login panel response: path=%s status=%s',request.url.path,response.status_code)
+        if response.status_code >= 400:
+            route = request.scope.get('route')
+            logger.warning('Admin request rejected: route=%s status=%s',getattr(route,'path','unmatched'),response.status_code)
         return response
 
     def owner(request):

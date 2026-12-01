@@ -55,7 +55,7 @@ class UIMessageManager(BaseMiddleware):
             await bot.delete_message(chat_id=chat_id,message_id=message_id)
         except Exception as exc:
             # Deleted, too old, or inaccessible messages must not block navigation.
-            logger.debug('Could not delete temporary Telegram message: %s',type(exc).__name__)
+            logger.warning('Could not delete temporary Telegram message: %s',type(exc).__name__)
 
     async def _send(self, message, text, **kwargs):
         sent = await message.answer(text,**kwargs)

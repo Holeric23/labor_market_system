@@ -1,13 +1,17 @@
 """Talk to the parser login endpoint over the private Docker network."""
 import json
+import logging
 import os
 import urllib.error
 import urllib.request
 
 from database.parser_auth import shared_proof
 
+logger = logging.getLogger(__name__)
+
 
 def request(action, actor, value=''):
+    logger.info('Parser login request: action=%s',action)
     try:
         proof = shared_proof(os.environ.get('DATABASE_URL',''))
         body = json.dumps({'action':action,'actor':actor,'value':value},ensure_ascii=False).encode('utf-8')
@@ -18,6 +22,11 @@ def request(action, actor, value=''):
             result = json.loads(response.read(8192).decode('utf-8'))
         if not isinstance(result,dict) or type(result.get('ok')) is not bool:
             raise ValueError()
+        logger.info('Parser login response: action=%s ok=%s',action,result['ok'])
         return result
-    except (ValueError,UnicodeError,OSError,urllib.error.URLError):
+    except (ValueError,UnicodeError,OSError,urllib.error.URLError) as exc:
+        # Exception messages and HTTP bodies can contain credentials. Log types only.
+        logger.warning('Parser login transport failed: action=%s error=%s http_status=%s cause=%s',
+                       action,type(exc).__name__,exc.code if isinstance(exc,urllib.error.HTTPError) else None,
+                       type(exc.reason).__name__ if isinstance(exc,urllib.error.URLError) else None)
         return {'ok':False,'error':'Не удаётся связаться с парсером. Проверьте контейнер парсера.'}

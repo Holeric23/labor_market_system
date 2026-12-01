@@ -10,6 +10,9 @@ from psycopg.types.json import Jsonb
 from database.connection import connect
 from database.migrate import migrate
 from database import collection
+from database.diagnostics import log_error
+
+logger = logging.getLogger(__name__)
 from parsers.adapters import batches
 from parsers.storage import store_batch, stage_batch, staged_batch, discard_staged
 
@@ -50,11 +53,11 @@ async def run_source(source, mode, inference, job_id=None):
         try:
             collection.cleanup()
         except Exception as exc:
-            logging.exception('Automatic retention failed')
+            log_error(logger,'Automatic retention failed',exc)
             try:
                 collection.retention_failed(type(exc).__name__)
-            except Exception:
-                logging.exception('Could not record retention failure')
+            except Exception as exc:
+                log_error(logger,'Could not record retention failure',exc)
         return True
     except Exception as exc:
         safe_errors = {'Не настроены TELEGRAM_API_ID и TELEGRAM_API_HASH',
@@ -73,6 +76,7 @@ async def run_source(source, mode, inference, job_id=None):
             'SessionBusyError':'Аккаунт Telegram сейчас занят другим действием. Попробуйте позже.',
         }
         error = str(exc) if isinstance(exc,ValueError) and str(exc) in safe_errors else explanations.get(type(exc).__name__,type(exc).__name__)
+        log_error(logger,'Parser collection failed',exc)
         logging.error('Parser failed: %s',error)
         with connect() as con:
             con.execute("UPDATE parser_runs SET state='failed',finished_at=now(),inserted_count=%s,error=%s WHERE id=%s", (total,error,run_id))
@@ -81,8 +85,8 @@ async def run_source(source, mode, inference, job_id=None):
     finally:
         try:
             discard_staged(run_id)
-        except Exception:
-            logging.exception('Could not remove staged collection data')
+        except Exception as exc:
+            log_error(logger,'Could not remove staged collection data',exc)
 
 
 def _job_error(job_id):
@@ -96,8 +100,8 @@ def _pulse(stop):
     while not stop.is_set():
         try:
             collection.heartbeat()
-        except Exception:
-            logging.exception('Could not update worker status')
+        except Exception as exc:
+            log_error(logger,'Could not update worker status',exc)
         stop.wait(15)
 
 
@@ -142,11 +146,11 @@ def worker():
                             del inference
                         collection.finish_job(job['id'],ok,None if ok else _job_error(job['id']))
                     except Exception as exc:
-                        logging.exception('Collection job failed')
+                        log_error(logger,'Collection job failed',exc)
                         collection.finish_job(job['id'],False,type(exc).__name__)
-                except Exception:
+                except Exception as exc:
                     needs_recovery = True
-                    logging.exception('Collection worker failed; retrying')
+                    log_error(logger,'Collection worker failed; retrying',exc)
                     time.sleep(5)
         finally:
             stop.set()
@@ -157,6 +161,10 @@ def worker():
 
 
 def main(argv=None):
+    logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+    # Keep third-party transport details out of the application diagnostics.
+    logging.getLogger('telethon').setLevel(logging.WARNING)
+    logging.info('Parser process starting')
     parser = argparse.ArgumentParser(description='Run supported parsers')
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--due',action='store_true')

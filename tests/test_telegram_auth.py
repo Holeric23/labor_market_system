@@ -256,3 +256,39 @@ def test_cancelled_start_cleans_session_and_allows_retry(tmp_path):
         assert (await login.start(42,'+79991234567'))['stage']=='code'
         await login.shutdown()
     asyncio.run(run())
+
+
+def test_connection_error_logs_stage_without_exception_secrets(tmp_path,caplog):
+    import logging
+    caplog.set_level(logging.INFO)
+    class Client(FakeTelegram):
+        async def connect(self): raise OSError('secret-connection-detail')
+    login=TelegramLogin(tmp_path/'telegram.session','123','hash',Client)
+    async def run():
+        with pytest.raises(LoginError): await login.start(42,'+79991234567')
+    asyncio.run(run())
+    assert 'connecting to Telegram' in caplog.text
+    assert 'start failed: OSError' in caplog.text
+    assert 'connected to Telegram' not in caplog.text
+    assert 'secret-connection-detail' not in caplog.text
+    assert '+79991234567' not in caplog.text
+
+
+def test_transport_failure_is_logged_without_payload(monkeypatch,caplog):
+    from bot.miniapp import parser_auth
+    class FailedOpener:
+        def open(self,*args,**kwargs):
+            raise urllib.error.URLError(OSError('secret-network-detail'))
+    monkeypatch.setattr(urllib.request,'build_opener',lambda *args:FailedOpener())
+    monkeypatch.setenv('DATABASE_URL','fixture-only')
+    assert not parser_auth.request('start',42,'+79991234567')['ok']
+    assert 'error=URLError' in caplog.text and 'cause=OSError' in caplog.text
+    assert 'secret-network-detail' not in caplog.text and '+79991234567' not in caplog.text
+
+
+def test_parser_entrypoint_enables_startup_diagnostics():
+    import subprocess
+    import sys
+    result=subprocess.run([sys.executable,'-m','parsers','--help'],capture_output=True,text=True)
+    assert result.returncode==0
+    assert 'INFO' in result.stderr and 'Parser process starting' in result.stderr
