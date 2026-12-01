@@ -27,6 +27,8 @@ class TelegramLogin:
         self.active = None
         self.expiry_task = None
         self.checked = None
+        self.qr_task = None
+        self.last_error = None
 
     def _metadata(self):
         path = self.session_file.with_suffix('.meta.json')
@@ -104,7 +106,8 @@ class TelegramLogin:
                            code_length=getattr(sent.type,'length',None),
                            delivery=delivery,can_resend=getattr(sent,'next_type',None) is not None,
                            resend_at=time.monotonic()+max(0,getattr(sent,'timeout',None) or 0))
-        logger.info('Parser login code requested: delivery=%s',delivery)
+        logger.info('Parser login code requested: delivery=%s next_type=%s timeout_seconds=%s',
+                    delivery,type(getattr(sent,'next_type',None)).__name__,getattr(sent,'timeout',None))
         return self._code_status()
 
     def _owner(self, actor):
@@ -114,6 +117,9 @@ class TelegramLogin:
             raise LoginError('Другой владелец уже выполняет вход. Дождитесь окончания попытки.')
 
     async def _clear(self):
+        qr_task, self.qr_task = self.qr_task, None
+        if qr_task and qr_task is not asyncio.current_task():
+            qr_task.cancel()
         active, self.active = self.active, None
         task, self.expiry_task = self.expiry_task, None
         if task and task is not asyncio.current_task():
@@ -142,15 +148,17 @@ class TelegramLogin:
         async with self.lock:
             self._owner(actor)
             if self.active:
+                if self.active['stage'] == 'qr':
+                    return {'stage':'qr','qr_url':self.active['qr'].url}
                 if self.active['stage'] == 'code':
                     return self._code_status()
                 return {'stage':self.active['stage']}
             if not self.session_file.is_file():
-                return {'stage':'idle'}
+                return {'stage':'idle','login_error':self.last_error} if self.last_error else {'stage':'idle'}
             metadata = self._access(actor)
             return {'stage':'session_present','private':metadata['private'],'checked':self.checked}
 
-    async def start(self, actor, phone, private=False):
+    async def start(self, actor, phone, private=False, *, use_qr=False):
         async with self.lock:
             self._owner(actor)
             if self.active:
@@ -160,11 +168,12 @@ class TelegramLogin:
             if not self.api_id or not str(self.api_id).isdigit() or not self.api_hash:
                 raise LoginError('Не настроены TELEGRAM_API_ID и TELEGRAM_API_HASH парсера.')
             phone = phone.strip() if isinstance(phone,str) else ''
-            if not re.fullmatch(r'\+[1-9][0-9]{6,14}',phone):
+            if not use_qr and not re.fullmatch(r'\+[1-9][0-9]{6,14}',phone):
                 raise LoginError('Укажите номер в международном формате, например +79991234567.')
             client = None
             path = None
             try:
+                self.last_error = None
                 self.session_file.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
                 path = self.session_file.parent / ('.login-'+secrets.token_hex(16)+'.session')
                 client = self._make_client(path)
@@ -176,6 +185,14 @@ class TelegramLogin:
                 if path.exists():
                     try: path.chmod(0o600)
                     except OSError as exc: logger.warning('Session file operation failed: %s',type(exc).__name__)
+                if use_qr:
+                    qr = await client.qr_login()
+                    self.active.update(stage='qr',qr=qr)
+                    self.qr_task = asyncio.create_task(self._wait_qr(self.active))
+                    # Install Telethon's update listener before exposing the QR.
+                    await asyncio.sleep(0)
+                    logger.info('Parser QR login ready')
+                    return {'stage':'qr'}
                 logger.info('Parser login sending code request to Telegram')
                 sent = await client.send_code_request(phone)
                 return self._sent_code(sent)
@@ -189,14 +206,50 @@ class TelegramLogin:
                     await self._clear()
                 elif client:
                     try: await client.disconnect()
-                    except Exception as exc: logger.warning('Session disconnect failed: %s',type(exc).__name__)
+                    except Exception as cleanup_error: logger.warning('Session disconnect failed: %s',type(cleanup_error).__name__)
                 if path:
                     for suffix in ('','-journal','-wal','-shm'):
                         try: Path(str(path)+suffix).unlink(missing_ok=True)
-                        except OSError as exc: logger.warning('Session file operation failed: %s',type(exc).__name__)
+                        except OSError as cleanup_error: logger.warning('Session file operation failed: %s',type(cleanup_error).__name__)
                 if isinstance(exc,LoginError):
                     raise
                 raise LoginError(self._error(exc)) from None
+
+    async def qr(self, actor, private=False):
+        if type(private) is not bool:
+            raise LoginError('Некорректный режим доступа.')
+        return await self.start(actor,'',private,use_qr=True)
+
+    async def _wait_qr(self, active):
+        try:
+            while True:
+                try:
+                    await active['qr'].wait()
+                except asyncio.TimeoutError:
+                    async with self.lock:
+                        if self.active is not active:
+                            return
+                        await active['qr'].recreate()
+                        logger.info('Parser QR login refreshed')
+                    continue
+                async with self.lock:
+                    if self.active is active:
+                        await self._finish()
+                        logger.info('Parser QR login completed')
+                return
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            async with self.lock:
+                if self.active is not active:
+                    return
+                if type(exc).__name__ == 'SessionPasswordNeededError':
+                    active['stage'] = 'password'
+                    logger.info('Parser QR login requires two-factor password')
+                else:
+                    logger.warning('Parser QR login failed: %s',type(exc).__name__)
+                    self.last_error = 'Не удалось завершить вход по QR. Попробуйте заново.'
+                    await self._clear()
 
     async def resend(self, actor):
         async with self.lock:
@@ -368,6 +421,7 @@ class TelegramLogin:
         async with self.lock:
             self._owner(actor)
             await self._clear()
+            self.last_error = None
             return {'stage':'session_present' if self.session_file.is_file() else 'idle'}
 
     async def shutdown(self):

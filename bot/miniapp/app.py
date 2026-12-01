@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.concurrency import run_in_threadpool
@@ -73,7 +73,7 @@ def create_app(settings):
     async def login_diagnostics(request, call_next):
         # Match known paths only; never log query strings, forms or cookies.
         paths = {'/parser/telegram', *(f'/parser/telegram/{action}' for action in
-                 ('start','resend','code','password','cancel','check','privacy','remove'))}
+                 ('start','qr','resend','code','password','cancel','check','privacy','remove'))}
         is_login = request.url.path in paths
         if is_login:
             logger.info('Parser login panel request: path=%s',request.url.path)
@@ -223,13 +223,15 @@ def create_app(settings):
         session = owner(request)
         if request.url.scheme != 'https':
             raise HTTPException(403,'Для входа в Telegram требуется HTTPS.')
-        if action not in ('start','resend','code','password','cancel','check','privacy','remove'):
+        if action not in ('start','qr','resend','code','password','cancel','check','privacy','remove'):
             raise HTTPException(404,'Действие не найдено.')
         if action != 'cancel' and not parser_login_allowed(request):
             raise HTTPException(403,'Вход доступен только через настроенный собственный HTTPS-адрес.')
         data = await form(request,max_bytes=4096)
         csrf(request,data)
         value = {'phone':data.get('value',''),'private':data.get('private') == '1'} if action == 'start' else data.get('value','')
+        if action == 'qr':
+            value = data.get('private') == '1'
         if action == 'privacy' and not value:
             value = 'shared'
         result = await run_in_threadpool(parser_auth.request,action,session['telegram_id'],value)
@@ -237,6 +239,32 @@ def create_app(settings):
         notice = result.get('error','') if not result.get('ok') else ''
         location = '/parser/telegram' + ('?' + urlencode({'notice':notice}) if notice else '')
         return RedirectResponse(location,status_code=303)
+
+    @app.get('/parser/telegram/qr-state')
+    async def telegram_qr_state(request: Request):
+        session = owner(request)
+        if not parser_login_allowed(request):
+            raise HTTPException(403)
+        result = await run_in_threadpool(parser_auth.request,'status',session['telegram_id'])
+        return JSONResponse({'stage':result.get('stage') if result.get('ok') else 'unavailable'})
+
+    @app.get('/parser/telegram/qr-image')
+    async def telegram_qr_image(request: Request):
+        session = owner(request)
+        if not parser_login_allowed(request):
+            raise HTTPException(403)
+        result = await run_in_threadpool(parser_auth.request,'status',session['telegram_id'])
+        if not result.get('ok') or result.get('stage') != 'qr':
+            raise HTTPException(409)
+        import io
+        import qrcode
+        from qrcode.image.svg import SvgPathImage
+        url = result.get('qr_url','')
+        if not url.startswith('tg://login?token=') or len(url)>512:
+            raise HTTPException(502)
+        output = io.BytesIO()
+        qrcode.make(url,image_factory=SvgPathImage,box_size=8,border=4).save(output)
+        return Response(output.getvalue(),media_type='image/svg+xml')
 
     @app.get('/sources')
     def sources(request: Request):
