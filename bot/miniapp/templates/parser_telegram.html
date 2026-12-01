@@ -22,7 +22,22 @@
   <h2>Аккаунт не подключён</h2><p>Войдите в пользовательский аккаунт Telegram для сбора каналов.</p>
   <form method="post" action="/parser/telegram/start"><input type="hidden" name="csrf" value="{{ session.csrf }}"><label>Номер телефона<input type="tel" name="value" placeholder="+79991234567" autocomplete="off" maxlength="16" required></label><label class="check"><input type="checkbox" name="private" value="1"> Личный аккаунт: управлять могу только я</label><button>Получить код</button></form>
 {% elif result.stage == 'code' %}
-  <h2>Код подтверждения</h2><p>Введите код из Telegram. На вход отведено 10 минут.</p><form method="post" action="/parser/telegram/code"><input type="hidden" name="csrf" value="{{ session.csrf }}"><label>Код<input type="text" name="value" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{3,12}" maxlength="12" required></label><button>Подтвердить</button></form><form method="post" action="/parser/telegram/cancel"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button>Отменить</button></form>
+  <h2>Код подтверждения</h2>
+  {% if result.delivery == 'app' %}<p>Telegram сообщил об отправке кода в приложение Telegram. Проверьте служебный чат Telegram на устройстве, где уже выполнен вход.</p>
+  {% elif result.delivery == 'sms' %}<p>Telegram сообщил об отправке SMS на указанный номер. Проверьте сообщения телефона.</p>
+  {% elif result.delivery == 'call' %}<p>Ожидайте звонок: код продиктует автоматический голос.</p>
+  {% elif result.delivery == 'missed_call' %}<p>Ожидайте пропущенный звонок. Код — последние цифры номера звонившего.</p>
+  {% elif result.delivery == 'email' %}<p>Telegram сообщил об отправке кода на почту, настроенную для входа в аккаунт. Проверьте входящие и спам.</p>
+  {% else %}<p>Введите код способом, указанным Telegram.</p>{% endif %}
+  <p>На вход отведено 10 минут с первого запроса.</p>
+  {% if result.code_length %}<p>Длина кода: {{ result.code_length }} цифр.</p>{% endif %}
+  <form method="post" action="/parser/telegram/code"><input type="hidden" name="csrf" value="{{ session.csrf }}"><label>Код<input type="text" name="value" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{3,12}" maxlength="12" required></label><button>Подтвердить</button></form>
+  {% if result.can_resend %}
+    {% if result.retry_after %}<p>Если код не пришёл, повторный запрос будет доступен через {{ result.retry_after }} сек. Затем обновите состояние.</p>
+    {% else %}<form method="post" action="/parser/telegram/resend"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button>Код не пришёл — запросить повторно</button></form>{% endif %}
+  {% else %}<p>Telegram не предложил повторную отправку. Если код не приходит, проверьте указанный способ доставки; можно отменить вход и попробовать позже.</p>{% endif %}
+  <p><a href="/parser/telegram">Обновить состояние</a></p>
+  <form method="post" action="/parser/telegram/cancel"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button>Отменить</button></form>
 {% elif result.stage == 'password' %}
   <h2>Двухэтапная защита</h2><form method="post" action="/parser/telegram/password"><input type="hidden" name="csrf" value="{{ session.csrf }}"><label>Пароль Telegram<input type="password" name="value" autocomplete="off" maxlength="1024" required></label><button>Войти</button></form><form method="post" action="/parser/telegram/cancel"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button>Отменить</button></form>
 {% else %}<h2>Вход выполняется</h2><p>Обновите страницу через несколько секунд.</p>{% endif %}

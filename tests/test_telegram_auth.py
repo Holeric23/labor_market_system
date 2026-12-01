@@ -17,6 +17,7 @@ class SessionPasswordNeededError(Exception): pass
 class PhoneCodeInvalidError(Exception): pass
 class PasswordHashInvalidError(Exception): pass
 class PhoneCodeExpiredError(Exception): pass
+class SentCodeTypeApp: pass
 
 
 class FakeTelegram:
@@ -30,7 +31,8 @@ class FakeTelegram:
     async def is_user_authorized(self): return self.path.read_text(encoding='utf-8') == 'authorized session'
     async def get_me(self): return SimpleNamespace(first_name='Test',username='test_account')
     async def disconnect(self): self.disconnected=True
-    async def send_code_request(self, phone): return SimpleNamespace(phone_code_hash='private-hash')
+    async def send_code_request(self, phone):
+        return SimpleNamespace(phone_code_hash='private-hash',type=SentCodeTypeApp(),next_type=None,timeout=None)
     async def sign_in(self, phone=None, code=None, phone_code_hash=None, password=None):
         if code:
             if self.code_expired: raise PhoneCodeExpiredError()
@@ -104,7 +106,8 @@ def test_internal_login_endpoint_requires_proof(tmp_path):
     try:
         with pytest.raises(urllib.error.HTTPError) as exc: call('status',auth='incorrect')
         assert exc.value.code==403
-        assert call('start','+79991234567')=={'ok':True,'stage':'code'}
+        result = call('start','+79991234567')
+        assert result=={'ok':True,'stage':'code','delivery':'app','code_length':None,'can_resend':False,'retry_after':0}
         assert call('code','12345')=={'ok':True,'stage':'session_present'}
         assert (tmp_path/'telegram.session').exists()
     finally:
@@ -164,4 +167,92 @@ def test_incomplete_authorization_is_not_saved(tmp_path):
         with pytest.raises(LoginError): await login.code(42,'12345')
         assert not (tmp_path/'telegram.session').exists()
         assert (await login.status(42))['stage']=='idle'
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(('kind','delivery'),[
+    ('SentCodeTypeApp','app'), ('SentCodeTypeSms','sms'),
+    ('SentCodeTypeCall','call'), ('SentCodeTypeMissedCall','missed_call'),
+    ('SentCodeTypeEmailCode','email'),
+])
+def test_code_delivery_matches_telegram_response(tmp_path,kind,delivery):
+    class Client(FakeTelegram):
+        async def send_code_request(self, phone):
+            return SimpleNamespace(type=type(kind,(),{})(),phone_code_hash='secret-hash',
+                                   next_type=object(),timeout=60)
+    login=TelegramLogin(tmp_path/'telegram.session','123','hash',Client)
+    async def run():
+        result=await login.start(42,'+79991234567')
+        assert result['delivery']==delivery and result['can_resend']
+        assert 0 < result['retry_after'] <= 60
+        assert await login.status(42)==result
+        assert 'secret-hash' not in json.dumps(result)
+        with pytest.raises(LoginError,match='через'): await login.resend(42)
+        with pytest.raises(LoginError): await login.resend(43)
+        await login.shutdown()
+    asyncio.run(run())
+
+
+def test_unsupported_delivery_is_not_reported_as_code_sent(tmp_path,caplog):
+    class Client(FakeTelegram):
+        async def send_code_request(self, phone):
+            return SimpleNamespace(type=type('SentCodeTypeFirebaseSms',(),{})(),phone_code_hash='secret-hash')
+    login=TelegramLogin(tmp_path/'telegram.session','123','hash',Client)
+    async def run():
+        with pytest.raises(LoginError,match='не поддерживает'): await login.start(42,'+79991234567')
+        assert (await login.status(42))['stage']=='idle'
+        assert not list(tmp_path.glob('.login-*'))
+    asyncio.run(run())
+    assert 'SentCodeTypeFirebaseSms' in caplog.text
+    assert '+79991234567' not in caplog.text and 'secret-hash' not in caplog.text
+
+
+def test_resend_uses_latest_hash_and_respects_flood_wait(tmp_path):
+    from telethon.tl import types, functions
+    class FloodWaitError(Exception): seconds=30
+    class Client(FakeTelegram):
+        calls=0
+        async def send_code_request(self,phone):
+            return types.auth.SentCode(types.auth.SentCodeTypeApp(5),'first',types.auth.CodeTypeSms(),0)
+        async def __call__(self,request):
+            assert isinstance(request,functions.auth.ResendCodeRequest)
+            assert request.phone_number=='+79991234567' and request.phone_code_hash=='first'
+            self.calls+=1
+            if self.calls==1: raise FloodWaitError()
+            return types.auth.SentCode(types.auth.SentCodeTypeSms(5),'second')
+        async def sign_in(self,**kwargs):
+            assert kwargs['phone_code_hash']=='second'
+            await super().sign_in(**kwargs)
+    login=TelegramLogin(tmp_path/'telegram.session','123','hash',Client)
+    async def run():
+        await login.start(42,'+79991234567')
+        with pytest.raises(LoginError,match='ограничил'): await login.resend(42)
+        assert (await login.status(42))['retry_after'] > 0
+        with pytest.raises(LoginError,match='через'): await login.resend(42)
+        assert login.active['client'].calls==1
+        login.active['resend_at']=0
+        result=await login.resend(42)
+        assert result['delivery']=='sms' and not result['can_resend']
+        with pytest.raises(LoginError,match='не предложил'): await login.resend(42)
+        assert (await login.code(42,'12345'))['stage']=='session_present'
+        await login.shutdown()
+    asyncio.run(run())
+
+
+def test_cancelled_start_cleans_session_and_allows_retry(tmp_path):
+    class Client(FakeTelegram):
+        async def send_code_request(self,phone):
+            await asyncio.sleep(60)
+    login=TelegramLogin(tmp_path/'telegram.session','123','hash',Client)
+    async def run():
+        task=asyncio.create_task(login.start(42,'+79991234567'))
+        await asyncio.sleep(0)
+        client=login.active['client']
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError): await task
+        assert client.disconnected and not list(tmp_path.glob('.login-*'))
+        assert (await login.status(42))['stage']=='idle'
+        login.client_factory=FakeTelegram
+        assert (await login.start(42,'+79991234567'))['stage']=='code'
+        await login.shutdown()
     asyncio.run(run())

@@ -1,11 +1,16 @@
 """Short-lived, owner-scoped Telegram login; secrets never enter PostgreSQL."""
 import asyncio
 import json
+import logging
+import math
 import os
 import re
 import secrets
+import time
 from pathlib import Path
 from parsers.session_guard import session_guard, SessionBusyError
+
+logger = logging.getLogger(__name__)
 
 
 class LoginError(Exception):
@@ -70,8 +75,36 @@ class TelegramLogin:
             'ApiIdInvalidError': 'Telegram не принял API ID или API hash парсера.',
             'PhoneNumberFloodError': 'Слишком много попыток входа. Повторите позже.',
             'FloodWaitError': 'Telegram временно ограничил попытки входа. Повторите позже.',
+            'SendCodeUnavailableError': 'Telegram больше не разрешает повторную отправку. Попробуйте войти позже.',
+            'TimeoutError': 'Telegram не ответил вовремя. Проверьте соединение и повторите позже.',
         }
         return messages.get(name,'Не удалось связаться с Telegram или выполнить вход. Попробуйте позже.')
+
+    def _code_status(self):
+        active = self.active
+        return {'stage':active['stage'], 'delivery':active['delivery'],
+                'code_length':active['code_length'],
+                'can_resend':active['can_resend'],
+                'retry_after':max(0,math.ceil(active['resend_at']-time.monotonic()))}
+
+    def _sent_code(self, sent):
+        delivery_type = type(getattr(sent,'type',None)).__name__
+        delivery = {
+            'SentCodeTypeApp':'app', 'SentCodeTypeSms':'sms',
+            'SentCodeTypeCall':'call', 'SentCodeTypeMissedCall':'missed_call',
+            'SentCodeTypeEmailCode':'email',
+        }.get(delivery_type)
+        # Do not pretend that unsupported flows (Firebase, email setup, etc.)
+        # have sent a code to the Telegram app.
+        if not delivery:
+            logger.warning('Parser login unsupported delivery: %s',delivery_type)
+            raise LoginError('Telegram выбрал способ входа, который панель пока не поддерживает. Откройте официальный Telegram на телефоне и попробуйте позже.')
+        self.active.update(stage='code',code_hash=sent.phone_code_hash,
+                           code_length=getattr(sent.type,'length',None),
+                           delivery=delivery,can_resend=getattr(sent,'next_type',None) is not None,
+                           resend_at=time.monotonic()+max(0,getattr(sent,'timeout',None) or 0))
+        logger.info('Parser login code requested: delivery=%s',delivery)
+        return self._code_status()
 
     def _owner(self, actor):
         if type(actor) is not int or not 0 < actor < 2**63:
@@ -108,6 +141,8 @@ class TelegramLogin:
         async with self.lock:
             self._owner(actor)
             if self.active:
+                if self.active['stage'] == 'code':
+                    return self._code_status()
                 return {'stage':self.active['stage']}
             if not self.session_file.is_file():
                 return {'stage':'idle'}
@@ -139,12 +174,12 @@ class TelegramLogin:
                     try: path.chmod(0o600)
                     except OSError: pass
                 sent = await client.send_code_request(phone)
-                self.active.update(stage='code',code_hash=sent.phone_code_hash)
-                return {'stage':'code'}
+                return self._sent_code(sent)
             except asyncio.CancelledError:
                 await self._clear()
                 raise
             except Exception as exc:
+                logger.warning('Parser login start failed: %s',type(exc).__name__)
                 if self.active:
                     await self._clear()
                 elif client:
@@ -154,6 +189,40 @@ class TelegramLogin:
                     for suffix in ('','-journal','-wal','-shm'):
                         try: Path(str(path)+suffix).unlink(missing_ok=True)
                         except OSError: pass
+                if isinstance(exc,LoginError):
+                    raise
+                raise LoginError(self._error(exc)) from None
+
+    async def resend(self, actor):
+        async with self.lock:
+            self._owner(actor)
+            if not self.active or self.active['stage'] != 'code':
+                raise LoginError('Сначала запросите код для входа.')
+            if not self.active['can_resend']:
+                raise LoginError('Telegram не предложил повторную отправку. Проверьте указанный способ доставки или отмените вход.')
+            remaining = self._code_status()['retry_after']
+            if remaining:
+                raise LoginError(f'Повторный запрос будет доступен через {remaining} сек. Обновите страницу позже.')
+            try:
+                from telethon.tl.functions.auth import ResendCodeRequest
+                sent = await self.active['client'](ResendCodeRequest(
+                    self.active['phone'],self.active['code_hash']))
+                return self._sent_code(sent)
+            except asyncio.CancelledError:
+                await self._clear()
+                raise
+            except Exception as exc:
+                logger.warning('Parser login resend failed: %s',type(exc).__name__)
+                if isinstance(exc,LoginError):
+                    await self._clear()
+                    raise
+                name = type(exc).__name__
+                if name == 'PhoneCodeExpiredError':
+                    await self._clear()
+                elif name == 'SendCodeUnavailableError':
+                    self.active['can_resend'] = False
+                elif name == 'FloodWaitError':
+                    self.active['resend_at'] = time.monotonic()+max(1,getattr(exc,'seconds',60))
                 raise LoginError(self._error(exc)) from None
 
     async def _finish(self):
@@ -247,7 +316,7 @@ class TelegramLogin:
                 raise LoginError('Сначала запросите код для входа.')
             value = value.strip() if isinstance(value,str) else ''
             if not re.fullmatch(r'[0-9]{3,12}',value):
-                raise LoginError('Введите код из Telegram цифрами.')
+                raise LoginError('Введите код подтверждения цифрами.')
             try:
                 await self.active['client'].sign_in(phone=self.active['phone'],code=value,phone_code_hash=self.active['code_hash'])
                 return await self._finish()

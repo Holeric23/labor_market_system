@@ -2,6 +2,7 @@
 import asyncio
 import hmac
 import json
+import logging
 import os
 import threading
 from concurrent.futures import TimeoutError
@@ -47,7 +48,7 @@ class LoginServer:
                     value = json.loads(self.rfile.read(size).decode('utf-8'))
                     if not isinstance(value,dict) or set(value)-{'action','actor','value'}: raise ValueError()
                     action,actor = value.get('action'),value.get('actor')
-                    if action not in ('status','start','code','password','cancel','check','privacy','remove'): raise ValueError()
+                    if action not in ('status','start','resend','code','password','cancel','check','privacy','remove'): raise ValueError()
                     if type(actor) is not int or not 0 < actor < 2**63: raise ValueError()
                     method = getattr(outer.workflow,action)
                     payload = value.get('value','')
@@ -69,7 +70,8 @@ class LoginServer:
                 except TimeoutError:
                     future.cancel()
                     return self.reply(200,{'ok':False,'error':'Telegram не ответил вовремя. Обновите состояние входа.'})
-                except Exception:
+                except Exception as exc:
+                    logging.getLogger(__name__).warning('Parser login action %s failed: %s',action,type(exc).__name__)
                     return self.reply(200,{'ok':False,'error':'Не удалось выполнить вход. Попробуйте позже.'})
 
         self.http = ThreadingHTTPServer(address,Handler)

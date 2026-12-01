@@ -200,7 +200,7 @@ def create_app(settings):
         session = owner(request)
         if request.url.scheme != 'https':
             raise HTTPException(403,'Для входа в Telegram требуется HTTPS.')
-        if action not in ('start','code','password','cancel','check','privacy','remove'):
+        if action not in ('start','resend','code','password','cancel','check','privacy','remove'):
             raise HTTPException(404,'Действие не найдено.')
         if action != 'cancel' and not parser_login_allowed(request):
             raise HTTPException(403,'Вход доступен только через настроенный собственный HTTPS-адрес.')
