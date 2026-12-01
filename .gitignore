@@ -13,3 +13,4 @@ data/
 /parsers/models/
 logs/
 backups/
+/tests/
