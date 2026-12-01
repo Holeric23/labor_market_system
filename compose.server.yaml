@@ -27,6 +27,8 @@ networks:
     ipam:
       config:
         - subnet: "${ADMIN_PROXY_SUBNET:-172.29.240.0/24}"
+          # Keep dynamic addresses separate from the static HTTPS proxy address.
+          ip_range: "${ADMIN_PROXY_IP_RANGE:-172.29.240.128/25}"
 volumes:
   https_data:
   https_config:
