@@ -104,9 +104,8 @@ def make_router(settings):
     async def documents(message, user):
         docs = {item['kind']:item for item in await run(clients.documents,user)}
         rows = [[link(DOCUMENT_LABELS[kind],docs[kind]['url'])] for kind in ('terms','privacy','consent','offer') if kind in docs]
-        missing = [DOCUMENT_LABELS[k] for k in REQUIRED if k not in docs]
-        if missing:
-            text = 'Документы ещё готовятся. Поиск будет доступен после их публикации.\n\nНе опубликованы: ' + ', '.join(missing) + '.'
+        if any(kind not in docs for kind in REQUIRED):
+            text = 'Документов пока нет.' if not docs else 'Документы пока опубликованы не полностью.'
         elif not docs['terms']['accepted']:
             text = 'Перед началом ознакомьтесь с условиями использования.'
             rows.append([button('Принимаю условия',f"accept:{docs['terms']['id']}")])
@@ -227,6 +226,16 @@ def make_router(settings):
         await ui.delivery(message,text,reply_markup=keyboard(rows),parse_mode=None)
 
     async def search(message, user):
+        state = await run(clients.state,user)
+        if not state['active_filter_id']:
+            if await run(clients.filters,user):
+                await filter_list(message,user)
+            elif state['wizard_step'] is not None:
+                await wizard(message,user,state['wizard_step'])
+            else:
+                await run(clients.new_draft,user)
+                await wizard(message,user,0)
+            return
         try:
             selection = await run(clients.prepare_selection,user,message.message_id)
         except PermissionError as exc:

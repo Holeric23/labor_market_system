@@ -8,19 +8,31 @@ from psycopg.types.json import Jsonb
 from database.connection import connect
 
 
-def stage_batch(source, run_id, batch):
+def stage_batch(con, source, run_id, batch, job_id=None):
     """Save raw posts without changing the active search results or source cursor."""
-    with connect() as con:
+    with con.transaction():
+        if job_id is not None:
+            job = con.execute('SELECT cancel_requested FROM collection_jobs WHERE id=%s',(job_id,)).fetchone()
+            if job and job['cancel_requested']:
+                raise ValueError('Сбор отменён')
         current = con.execute('SELECT enabled,deleted_at,revision FROM sources WHERE id=%s FOR UPDATE', (source['id'],)).fetchone()
         if not current or not current['enabled'] or current['deleted_at'] is not None or current['revision'] != source['revision']:
             raise ValueError('Настройки источника изменились во время запуска')
-        for publication in batch.publications:
+        # A URL can occur twice in a batch. Preserve the last observation.
+        posts = {post.url:post for post in batch.publications}
+        urls, texts, dates = [], [], []
+        for publication in posts.values():
             published_at = publication.published_at
             if published_at and (published_at.tzinfo is None or published_at.utcoffset() is None):
                 published_at = None
-            con.execute('''INSERT INTO collection_staged_publications(run_id,url,text,published_at) VALUES (%s,%s,%s,%s)
+            urls.append(publication.url)
+            texts.append(publication.text)
+            dates.append(published_at)
+        if urls:
+            con.execute('''INSERT INTO collection_staged_publications(run_id,url,text,published_at)
+              SELECT %s,u,t,d FROM unnest(%s::text[],%s::text[],%s::timestamptz[]) AS page(u,t,d)
               ON CONFLICT(run_id,url) DO UPDATE SET text=excluded.text,published_at=excluded.published_at''',
-              (run_id,publication.url,publication.text,published_at))
+              (run_id,urls,texts,dates))
 
 
 def staged_batch(run_id, cursor):

@@ -38,11 +38,19 @@ async def run_source(source, mode, inference, job_id=None):
     try:
         if collection.is_cancelled(job_id):
             raise ValueError('Сбор отменён')
-        async for batch in batches(source,mode):
-            if collection.is_cancelled(job_id):
-                raise ValueError('Сбор отменён')
-            stage_batch(source,run_id,batch)
-            cursor = batch.cursor
+        started = time.monotonic()
+        stage_seconds = 0.0
+        posts = 0
+        with connect() as staging:
+            staging.autocommit = True
+            async for batch in batches(source,mode):
+                page_ready = time.monotonic()
+                stage_batch(staging,source,run_id,batch,job_id)
+                stage_seconds += time.monotonic() - page_ready
+                posts += len(batch.publications)
+                cursor = batch.cursor
+        logger.info('Download complete: source=%s posts=%s elapsed_seconds=%.2f staging_seconds=%.2f',
+                    source['id'],posts,time.monotonic()-started,stage_seconds)
         if collection.is_cancelled(job_id):
             raise ValueError('Сбор отменён')
         total = store_batch(source,run_id,staged_batch(run_id,cursor),inference,job_id)

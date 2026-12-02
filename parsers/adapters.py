@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 async def batches(source, mode):
-    parameters = {'batch_size':50,'max_items':1000,'overlap_days':3,'overlap_limit':500,
+    parameters = {'batch_size':100 if source['kind']=='telegram' else 50,'max_items':1000,'overlap_days':3,'overlap_limit':500,
                   'timeout_ms':30000,'delay_seconds':2}
     unknown = set(source['parameters']) - set(parameters)
     if unknown:
