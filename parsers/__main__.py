@@ -45,9 +45,8 @@ async def run_source(source, mode, inference, job_id=None):
             staging.autocommit = True
             async for batch in batches(source,mode):
                 page_ready = time.monotonic()
-                stage_batch(staging,source,run_id,batch,job_id)
+                posts += stage_batch(staging,source,run_id,batch,job_id)
                 stage_seconds += time.monotonic() - page_ready
-                posts += len(batch.publications)
                 cursor = batch.cursor
         logger.info('Download complete: source=%s posts=%s elapsed_seconds=%.2f staging_seconds=%.2f',
                     source['id'],posts,time.monotonic()-started,stage_seconds)
@@ -72,7 +71,8 @@ async def run_source(source, mode, inference, job_id=None):
                        'Не создана отдельная Telegram-сессия парсера',
                        'Telegram-сессия парсера не авторизована',
                        'Run history collection once before regular Telegram collection',
-                       'Настройки источника изменились во время запуска', 'Сбор отменён'}
+                       'Настройки источника изменились во время запуска', 'Сбор отменён',
+                       'Telegram повторил страницу истории канала'}
         explanations = {
             'AuthKeyUnregisteredError':'Сессия Telegram больше не действует. Подключите аккаунт заново.',
             'SessionRevokedError':'Сессия Telegram отозвана. Подключите аккаунт заново.',

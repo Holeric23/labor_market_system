@@ -32,7 +32,6 @@
       <button>Запустить сбор всех</button>
     </form>
   </details>
-  <a href="/sources">Обновить состояние</a>
   <p id="progress-error" role="status" hidden></p>
   <div id="channel-progress">{% include 'channel_progress.html' %}</div>
   <script src="/static/channel-progress.js" defer></script>
@@ -54,18 +53,12 @@
   </form>
 </section>
 <section class="panel">
-  <h2>Настроенные источники</h2>
+  <details><summary>Настройки каналов</summary>
   {% if sources %}
     {% for source in sources %}
       <details>
         <summary>{{ source.name }} · Telegram · {{ 'включён' if source.enabled else 'выключен' }} · Изменить</summary>
         <p><a href="{{ source.address }}" rel="noopener noreferrer">{{ source.address }}</a></p>
-        {% if source.enabled %}
-        <form method="post" action="/sources/{{ source.id }}/collect">
-          <input type="hidden" name="csrf" value="{{ session.csrf }}">
-          <button>Запустить сбор</button>
-        </form>
-        {% else %}<p><small>Включите источник, чтобы запустить сбор.</small></p>{% endif %}
         <form method="post" action="/sources/{{ source.id }}/edit">
           <input type="hidden" name="csrf" value="{{ session.csrf }}">
           {{ fields(source) }}
@@ -83,6 +76,7 @@
       </details>
     {% endfor %}
   {% else %}<p>Источники не настроены.</p>{% endif %}
+  </details>
 </section>
 {% if archived_sources %}
 <section class="panel"><h2>Удалённые источники</h2>

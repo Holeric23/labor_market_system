@@ -269,7 +269,13 @@ def create_app(settings):
     def progress_context(request):
         session = owner(request)
         jobs,worker_online = collection.list_jobs(session['telegram_id'])
-        return dict(jobs=jobs,worker_online=worker_online,channels=collection.channel_progress(session['telegram_id']))
+        channels = collection.channel_progress(session['telegram_id'])
+        latest = {channel['job_id'] for channel in channels}
+        history = {}
+        for job in jobs:
+            if job['id'] not in latest and job['status'] in ('succeeded','failed','cancelled'):
+                history.setdefault(job['source_id'],[]).append(job)
+        return dict(history=history,worker_online=worker_online,channels=channels)
 
     @app.get('/sources/progress')
     def sources_progress(request: Request):

@@ -14,6 +14,7 @@
       {% endif %}
     {% elif channel.status == 'succeeded' %}
       Завершено{% if channel.phase %} · Найдено постов: {{ channel.downloaded }}{% endif %}
+      {% if channel.inserted_count is not none %} · Новых текстов: {{ channel.inserted_count }}{% endif %}
       <progress aria-label="Завершено · {{ channel.name }}" value="1" max="1"></progress>
     {% elif channel.status in ('failed','cancelled') %}
       {{ 'Ошибка' if channel.status == 'failed' else 'Отменено' }}{% if channel.phase %} · Найдено постов: {{ channel.downloaded }}{% endif %}
@@ -21,18 +22,28 @@
       {{ 'В очереди' if channel.status == 'queued' else 'Сбор ещё не запускался' }}
       <progress aria-label="Ожидание · {{ channel.name }}" value="0" max="1"></progress>
     {% endif %}
+    {% if channel.error %}<p>{{ channel.error }}</p>{% endif %}
+    {% if channel.progress_at and channel.status == 'running' %}<small>Последний прогресс: {{ channel.progress_at }}</small>{% endif %}
+    {% if channel.status in ('running','queued') %}
+      {% if not channel.cancel_requested %}
+        <form method="post" action="/collection/{{ channel.job_id }}/cancel">
+          <input type="hidden" name="csrf" value="{{ session.csrf }}">
+          <button>{{ 'Остановить текущий парсинг' if channel.status == 'running' else 'Убрать из очереди' }}</button>
+        </form>
+      {% endif %}
+    {% elif channel.enabled %}
+      <form method="post" action="/sources/{{ channel.source_id }}/collect">
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <button>{{ 'Запустить заново' if channel.status else 'Запустить сбор' }}</button>
+      </form>
+    {% endif %}
+    {% if history.get(channel.source_id) %}
+      <details id="history-{{ channel.source_id }}">
+        <summary>Предыдущие запуски</summary>
+        {% for job in history[channel.source_id] %}
+          <p>{{ job.started_at or job.requested_at }} · {{ {'succeeded':'Завершено','failed':'Ошибка','cancelled':'Отменено'}[job.status] }}{% if job.error %} · {{ job.error }}{% endif %}{% if job.inserted_count is not none %} · Новых текстов: {{ job.inserted_count }}{% endif %}</p>
+        {% endfor %}
+      </details>
+    {% endif %}
   </div>
 {% endfor %}
-<h3>История заданий</h3>
-  {% if jobs %}
-  <div class="table-scroll"><table><thead><tr><th>Источник</th><th>Состояние</th><th>Начало</th><th>Результат</th><th></th></tr></thead><tbody>
-  {% for job in jobs %}
-  <tr><td>{{ job.name }}</td>
-    <td>{% if job.cancel_requested and job.status == 'running' %}Останавливается{% else %}{{ {'queued':'В очереди','running':'Выполняется','succeeded':'Завершено','failed':'Ошибка','cancelled':'Отменено'}[job.status] }}{% endif %}</td>
-    <td>{{ job.started_at or job.requested_at }}</td><td>{% if job.status == 'running' %}
-      {% if job.phase == 'processing' %}Обработка: {{ job.processed }} постов · Скачано: {{ job.downloaded }}
-      {% elif job.phase == 'download' %}Скачивание: {{ job.downloaded }} постов{% else %}Подготовка{% endif %}
-      {% if job.progress_at %}<br><small>Последний прогресс: {{ job.progress_at }}</small>{% endif %}
-      {% elif job.inserted_count is not none %}Новых текстов: {{ job.inserted_count }}{% endif %}{% if job.error %} {{ job.error }}{% endif %}</td>
-    <td>{% if job.status in ('queued','running') and not job.cancel_requested %}<form method="post" action="/collection/{{ job.id }}/cancel"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button>Остановить</button></form>{% endif %}</td></tr>
-  {% endfor %}</tbody></table></div>{% else %}<p>Заданий сбора пока нет.</p>{% endif %}

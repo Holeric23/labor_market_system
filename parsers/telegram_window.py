@@ -69,9 +69,14 @@ async def telegram_batches(client, source_name, channel_url, mode, cursor, param
         crossed = False
         fresh = []
         last_id = None
-        # Telethon's default direction is newest to oldest. offset_id and max_id
-        # are exclusive, so the last processed ID is safe to use on resume.
-        async for message in client.iter_messages(entity,limit=limit,offset_id=offset,max_id=upper+1):
+        # Telethon takes max(offset_id, max_id) in descending order. Pass
+        # only the current exclusive boundary so subsequent pages move back.
+        boundary = min(offset,upper+1) if offset else upper+1
+        previous_id = boundary
+        async for message in client.iter_messages(entity,limit=limit,offset_id=boundary):
+            if message.id >= previous_id:
+                raise ValueError('Telegram повторил страницу истории канала')
+            previous_id = message.id
             seen_in_page += 1
             stamp = _instant(message.date,'публикация Telegram')
             if stamp < fresh_cutoff:

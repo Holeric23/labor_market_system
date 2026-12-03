@@ -10,7 +10,12 @@ async function refreshProgress() {
     const content = await response.text();
     if (content !== previous) {
       const focusedForm = panel.contains(document.activeElement) && document.activeElement.closest('form');
+      const openHistory = Array.from(panel.querySelectorAll('details[open]'), details => details.id);
       panel.innerHTML = content;
+      for (const id of openHistory) {
+        const details = document.getElementById(id);
+        if (details) details.open = true;
+      }
       previous = content;
       if (focusedForm) {
         const replacement = Array.from(panel.querySelectorAll('form')).find(form => form.action === focusedForm.action);

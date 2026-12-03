@@ -81,11 +81,13 @@ def enqueue_due():
 def channel_progress(actor):
     with connect() as con:
         _owner(con,actor)
-        return con.execute("""SELECT s.name,j.status,j.phase,j.downloaded,j.processed,j.cancel_requested
+        return con.execute("""SELECT s.id AS source_id,s.enabled,s.name,j.id AS job_id,j.status,j.phase,
+          j.downloaded,j.processed,j.cancel_requested,j.error,j.progress_at,r.inserted_count
           FROM sources s LEFT JOIN LATERAL (
-            SELECT status,phase,downloaded,processed,cancel_requested FROM collection_jobs
+            SELECT * FROM collection_jobs
             WHERE source_id=s.id ORDER BY requested_at DESC,id DESC LIMIT 1
-          ) j ON true WHERE s.kind='telegram' AND s.deleted_at IS NULL ORDER BY s.id""").fetchall()
+          ) j ON true LEFT JOIN parser_runs r ON r.id=j.parser_run_id
+          WHERE s.kind='telegram' AND s.deleted_at IS NULL ORDER BY (j.status='running') DESC NULLS LAST,s.id""").fetchall()
 
 
 def list_jobs(actor, limit=40):

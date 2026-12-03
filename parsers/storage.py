@@ -29,14 +29,20 @@ def stage_batch(con, source, run_id, batch, job_id=None):
             urls.append(publication.url)
             texts.append(publication.text)
             dates.append(published_at)
+        added = 0
         if urls:
-            con.execute('''INSERT INTO collection_staged_publications(run_id,url,text,published_at)
+            added = con.execute('''INSERT INTO collection_staged_publications(run_id,url,text,published_at)
               SELECT %s,u,t,d FROM unnest(%s::text[],%s::text[],%s::timestamptz[]) AS page(u,t,d)
-              ON CONFLICT(run_id,url) DO UPDATE SET text=excluded.text,published_at=excluded.published_at''',
-              (run_id,urls,texts,dates))
+              ON CONFLICT(run_id,url) DO NOTHING''', (run_id,urls,texts,dates)).rowcount
+            if added < len(urls):
+                con.execute('''UPDATE collection_staged_publications p SET text=t,published_at=d
+                  FROM unnest(%s::text[],%s::text[],%s::timestamptz[]) AS page(u,t,d)
+                  WHERE p.run_id=%s AND p.url=u AND (p.text,p.published_at) IS DISTINCT FROM (t,d)''',
+                  (urls,texts,dates,run_id))
         if job_id is not None:
             con.execute("""UPDATE collection_jobs SET phase='download',downloaded=downloaded+%s,
-              progress_at=clock_timestamp() WHERE id=%s""", (len(batch.publications),job_id))
+              progress_at=clock_timestamp() WHERE id=%s""", (added,job_id))
+    return added
 
 
 def staged_batch(run_id, cursor):
