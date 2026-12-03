@@ -195,7 +195,7 @@ def main(argv=None):
             collection.recover_interrupted()
             with connect() as con:
                 if args.due:
-                    sources = con.execute('SELECT * FROM sources WHERE enabled AND deleted_at IS NULL AND schedule_enabled AND next_run_at<=now() ORDER BY next_run_at,id').fetchall()
+                    sources = collection.due_sources(con)
                 else:
                     sources = con.execute('SELECT * FROM sources WHERE enabled AND deleted_at IS NULL AND id=%s', (args.source,)).fetchall()
                     if not sources:

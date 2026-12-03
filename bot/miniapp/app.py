@@ -266,13 +266,22 @@ def create_app(settings):
         qrcode.make(url,image_factory=SvgPathImage,box_size=8,border=4).save(output)
         return Response(output.getvalue(),media_type='image/svg+xml')
 
+    def progress_context(request):
+        session = owner(request)
+        jobs,worker_online = collection.list_jobs(session['telegram_id'])
+        return dict(jobs=jobs,worker_online=worker_online,channels=collection.channel_progress(session['telegram_id']))
+
+    @app.get('/sources/progress')
+    def sources_progress(request: Request):
+        return render(request,'channel_progress.html',**progress_context(request))
+
     @app.get('/sources')
     def sources(request: Request):
         session = owner(request)
-        jobs,worker_online = collection.list_jobs(session['telegram_id'])
-        return render(request,'sources.html',sources=repository.list_sources(session['telegram_id']),
-                      archived_sources=repository.list_sources(session['telegram_id'],archived=True),
-                      jobs=jobs,worker_online=worker_online,retention=collection.retention_settings(session['telegram_id']))
+        return render(request,'sources.html',sources=[s for s in repository.list_sources(session['telegram_id']) if s['kind']=='telegram'],
+                      archived_sources=[s for s in repository.list_sources(session['telegram_id'],archived=True) if s['kind']=='telegram'],
+                      **progress_context(request),retention=collection.retention_settings(session['telegram_id']),
+                      schedule=collection.schedule_settings(session['telegram_id']))
 
     def source_fields(data):
         keys = ('batch_size','max_items','overlap_days','overlap_limit','timeout_ms','delay_seconds')
@@ -312,6 +321,18 @@ def create_app(settings):
         try:
             await run_in_threadpool(collection.enqueue,session['telegram_id'],source_id)
         except (ValueError, PermissionError, OverflowError) as exc:
+            raise HTTPException(400,str(exc)) from None
+        return RedirectResponse('/sources',status_code=303)
+
+    @app.post('/collection/schedule')
+    async def collection_schedule(request: Request):
+        session = owner(request)
+        data = await form(request)
+        csrf(request,data)
+        try:
+            await run_in_threadpool(collection.save_schedule,session['telegram_id'],
+                                    data.get('enabled') == '1',int(data.get('minutes','')))
+        except ValueError as exc:
             raise HTTPException(400,str(exc)) from None
         return RedirectResponse('/sources',status_code=303)
 

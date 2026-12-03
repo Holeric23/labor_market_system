@@ -1,0 +1,38 @@
+  <p>Исполнитель: {% if worker_online %}работает{% else %}не отвечает — задания останутся в очереди до запуска контейнера парсера{% endif %}.</p>
+<h3>Прогресс по каналам</h3>
+{% for channel in channels %}
+  <div class="channel-progress">
+    <strong>{{ channel.name }}</strong>
+    {% if channel.status == 'running' %}
+      {% if channel.cancel_requested %}Останавливается · {% endif %}
+      {% if channel.phase == 'processing' %}
+        Обработано {{ channel.processed }} из {{ channel.downloaded }} найденных постов
+        <progress aria-label="Обработка · {{ channel.name }}" value="{{ channel.processed }}" max="{{ channel.downloaded or 1 }}"></progress>
+      {% else %}
+        Скачивание · Найдено постов: {{ channel.downloaded }}
+        <progress aria-label="Скачивание · {{ channel.name }}"></progress>
+      {% endif %}
+    {% elif channel.status == 'succeeded' %}
+      Завершено{% if channel.phase %} · Найдено постов: {{ channel.downloaded }}{% endif %}
+      <progress aria-label="Завершено · {{ channel.name }}" value="1" max="1"></progress>
+    {% elif channel.status in ('failed','cancelled') %}
+      {{ 'Ошибка' if channel.status == 'failed' else 'Отменено' }}{% if channel.phase %} · Найдено постов: {{ channel.downloaded }}{% endif %}
+    {% else %}
+      {{ 'В очереди' if channel.status == 'queued' else 'Сбор ещё не запускался' }}
+      <progress aria-label="Ожидание · {{ channel.name }}" value="0" max="1"></progress>
+    {% endif %}
+  </div>
+{% endfor %}
+<h3>История заданий</h3>
+  {% if jobs %}
+  <div class="table-scroll"><table><thead><tr><th>Источник</th><th>Состояние</th><th>Начало</th><th>Результат</th><th></th></tr></thead><tbody>
+  {% for job in jobs %}
+  <tr><td>{{ job.name }}</td>
+    <td>{% if job.cancel_requested and job.status == 'running' %}Останавливается{% else %}{{ {'queued':'В очереди','running':'Выполняется','succeeded':'Завершено','failed':'Ошибка','cancelled':'Отменено'}[job.status] }}{% endif %}</td>
+    <td>{{ job.started_at or job.requested_at }}</td><td>{% if job.status == 'running' %}
+      {% if job.phase == 'processing' %}Обработка: {{ job.processed }} постов · Скачано: {{ job.downloaded }}
+      {% elif job.phase == 'download' %}Скачивание: {{ job.downloaded }} постов{% else %}Подготовка{% endif %}
+      {% if job.progress_at %}<br><small>Последний прогресс: {{ job.progress_at }}</small>{% endif %}
+      {% elif job.inserted_count is not none %}Новых текстов: {{ job.inserted_count }}{% endif %}{% if job.error %} {{ job.error }}{% endif %}</td>
+    <td>{% if job.status in ('queued','running') and not job.cancel_requested %}<form method="post" action="/collection/{{ job.id }}/cancel"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button>Остановить</button></form>{% endif %}</td></tr>
+  {% endfor %}</tbody></table></div>{% else %}<p>Заданий сбора пока нет.</p>{% endif %}

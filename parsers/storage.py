@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+import time
 import uuid
 from datetime import timezone
 from psycopg.types.json import Jsonb
@@ -33,6 +34,9 @@ def stage_batch(con, source, run_id, batch, job_id=None):
               SELECT %s,u,t,d FROM unnest(%s::text[],%s::text[],%s::timestamptz[]) AS page(u,t,d)
               ON CONFLICT(run_id,url) DO UPDATE SET text=excluded.text,published_at=excluded.published_at''',
               (run_id,urls,texts,dates))
+        if job_id is not None:
+            con.execute("""UPDATE collection_jobs SET phase='download',downloaded=downloaded+%s,
+              progress_at=clock_timestamp() WHERE id=%s""", (len(batch.publications),job_id))
 
 
 def staged_batch(run_id, cursor):
@@ -101,8 +105,19 @@ def _complete_job(con, source, run_id, job_id, created):
     con.execute("UPDATE collection_jobs SET status='succeeded',finished_at=now(),error=NULL WHERE id=%s", (job_id,))
 
 
+def report_processing(job_id, processed):
+    with connect() as progress:
+        job = progress.execute("""UPDATE collection_jobs SET phase='processing',processed=%s,
+          progress_at=clock_timestamp() WHERE id=%s RETURNING cancel_requested""", (processed,job_id)).fetchone()
+        if job and job['cancel_requested']:
+            raise ValueError('Сбор отменён')
+
+
 def store_batch(source, run_id, batch, inference, job_id=None):
     """Retain old ready sets and commit source cursor only with its data."""
+    if job_id is not None:
+        report_processing(job_id,0)
+    last_progress = time.monotonic()
     with connect() as con:
         con.execute('SELECT pg_advisory_xact_lock(%s)', (174925603,))
         current = con.execute('SELECT * FROM sources WHERE id=%s FOR UPDATE', (source['id'],)).fetchone()
@@ -128,7 +143,10 @@ def store_batch(source, run_id, batch, inference, job_id=None):
             con.execute('''INSERT INTO document_classes SELECT %s,content_id,class_id,role,score FROM document_classes WHERE result_set_id=%s''', (result_set,old))
             con.execute('''INSERT INTO result_publications SELECT %s,publication_id,content_id,published_at FROM result_publications WHERE result_set_id=%s''', (result_set,old))
         created = 0
-        for publication in batch.publications:
+        for processed, publication in enumerate(batch.publications):
+            if job_id is not None and time.monotonic()-last_progress >= 10:
+                report_processing(job_id,processed)
+                last_progress = time.monotonic()
             text = publication.text
             digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
             row = con.execute('INSERT INTO contents(text_sha256,text) VALUES (%s,%s) ON CONFLICT(text_sha256) DO NOTHING RETURNING id', (digest,text)).fetchone()

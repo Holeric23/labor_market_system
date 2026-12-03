@@ -32,7 +32,7 @@ def enqueue_all(actor, mode='history'):
         raise ValueError('Некорректный режим сбора.')
     with connect() as con:
         _owner(con,actor)
-        sources = con.execute('SELECT * FROM sources WHERE enabled AND deleted_at IS NULL ORDER BY id FOR UPDATE').fetchall()
+        sources = con.execute("SELECT * FROM sources WHERE kind='telegram' AND enabled AND deleted_at IS NULL ORDER BY id FOR UPDATE").fetchall()
         created = 0
         for source in sources:
             if _enqueue(con,source,'history' if source['kind']=='telegram' else 'new',actor):
@@ -40,10 +40,36 @@ def enqueue_all(actor, mode='history'):
         return created
 
 
+def schedule_settings(actor):
+    with connect() as con:
+        _owner(con,actor)
+        return con.execute('SELECT * FROM collection_schedule WHERE singleton').fetchone()
+
+
+def save_schedule(actor, enabled, minutes):
+    if type(enabled) is not bool or type(minutes) is not int or not 1 <= minutes <= 525600:
+        raise ValueError('Укажите интервал от 1 до 525600 минут.')
+    with connect() as con:
+        _owner(con,actor)
+        con.execute("""UPDATE collection_schedule SET enabled=%s, interval_minutes=%s,
+          next_run_at=CASE WHEN %s THEN now()+%s * interval '1 minute' END WHERE singleton""",
+          (enabled,minutes,enabled,minutes))
+
+
+def due_sources(con):
+    schedule = con.execute('SELECT enabled,next_run_at<=now() AS due FROM collection_schedule WHERE singleton FOR UPDATE').fetchone()
+    if schedule['enabled'] is None:
+        return con.execute('''SELECT * FROM sources WHERE enabled AND deleted_at IS NULL
+          AND schedule_enabled AND next_run_at<=now() ORDER BY next_run_at,id FOR UPDATE SKIP LOCKED''').fetchall()
+    if not schedule['enabled'] or not schedule['due']:
+        return []
+    con.execute("UPDATE collection_schedule SET next_run_at=now()+interval_minutes * interval '1 minute' WHERE singleton")
+    return con.execute("SELECT * FROM sources WHERE kind='telegram' AND enabled AND deleted_at IS NULL ORDER BY id").fetchall()
+
+
 def enqueue_due():
     with connect() as con:
-        sources = con.execute('''SELECT * FROM sources WHERE enabled AND deleted_at IS NULL
-          AND schedule_enabled AND next_run_at<=now() ORDER BY next_run_at,id FOR UPDATE SKIP LOCKED''').fetchall()
+        sources = due_sources(con)
         created = 0
         for source in sources:
             if _enqueue(con,source,'history' if source['kind']=='telegram' else 'new',None):
@@ -52,12 +78,23 @@ def enqueue_due():
         return created
 
 
+def channel_progress(actor):
+    with connect() as con:
+        _owner(con,actor)
+        return con.execute("""SELECT s.name,j.status,j.phase,j.downloaded,j.processed,j.cancel_requested
+          FROM sources s LEFT JOIN LATERAL (
+            SELECT status,phase,downloaded,processed,cancel_requested FROM collection_jobs
+            WHERE source_id=s.id ORDER BY requested_at DESC,id DESC LIMIT 1
+          ) j ON true WHERE s.kind='telegram' AND s.deleted_at IS NULL ORDER BY s.id""").fetchall()
+
+
 def list_jobs(actor, limit=40):
     with connect() as con:
         _owner(con,actor)
         jobs = con.execute('''SELECT j.*,s.name,s.address,r.inserted_count FROM collection_jobs j
           JOIN sources s ON s.id=j.source_id LEFT JOIN parser_runs r ON r.id=j.parser_run_id
-          ORDER BY j.requested_at DESC LIMIT %s''', (limit,)).fetchall()
+          WHERE s.kind='telegram'
+          ORDER BY (j.status='running') DESC,j.requested_at DESC LIMIT %s''', (limit,)).fetchall()
         online = con.execute("SELECT last_seen_at > now()-interval '60 seconds' AS online FROM collection_worker_status WHERE singleton=true").fetchone()
         return jobs, bool(online and online['online'])
 
