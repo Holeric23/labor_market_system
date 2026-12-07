@@ -29,9 +29,11 @@ def _url(value):
 
 
 def _documents(con, user):
-    return con.execute('''SELECT d.*, (a.document_id IS NOT NULL) AS accepted
+    return con.execute('''SELECT d.*, COALESCE(decision.accepted, a.document_id IS NOT NULL) AS accepted
         FROM current_product_documents c JOIN product_documents d ON d.id=c.document_id
-        LEFT JOIN product_document_acceptances a ON a.document_id=d.id AND a.telegram_id=%s''', (user,)).fetchall()
+        LEFT JOIN product_document_acceptances a ON a.document_id=d.id AND a.telegram_id=%s
+        LEFT JOIN LATERAL (SELECT accepted FROM product_document_decisions
+            WHERE document_id=d.id AND telegram_id=%s ORDER BY id DESC LIMIT 1) decision ON true''', (user,user)).fetchall()
 
 
 def _ready(con, user):
@@ -50,6 +52,41 @@ def _ready(con, user):
     if any(not docs[kind]['accepted'] for kind in ('terms','consent')):
         raise PermissionError('Сначала ознакомьтесь с документами и подтвердите согласие.')
     return client
+
+
+def _activate_filter(con, user, row):
+    con.execute('''UPDATE client_interface_state SET active_filter_id=%s,editing_filter_id=%s,draft_filter=%s,
+        draft_name=%s,awaiting=NULL,wizard_step=NULL,updated_at=now() WHERE telegram_id=%s''',
+        (row['id'],row['id'],Jsonb(normalize(row['filter_json'])),row['name'],user))
+
+
+def _matching_filter(con, user, filters):
+    return con.execute('''SELECT id,name,filter_json FROM saved_filters
+        WHERE telegram_id=%s AND deleted_at IS NULL AND filter_json=%s
+        ORDER BY provisional,updated_at DESC,id DESC LIMIT 1''', (user,Jsonb(filters))).fetchone()
+
+
+def _search_filter(con, user, state):
+    chosen = con.execute('''SELECT id,name,filter_json,provisional FROM saved_filters
+        WHERE id=%s AND telegram_id=%s AND deleted_at IS NULL''', (state['active_filter_id'],user)).fetchone()
+    if not chosen:
+        raise ValueError('Выберите сохранённый фильтр.')
+    if state['editing_filter_id'] != chosen['id']:
+        return normalize(chosen['filter_json'])
+    filters = normalize(state['draft_filter'])
+    if filters != normalize(chosen['filter_json']):
+        match = _matching_filter(con,user,filters)
+        if match:
+            chosen = match
+        elif chosen['provisional']:
+            chosen = con.execute('''UPDATE saved_filters SET filter_json=%s WHERE id=%s
+                RETURNING id,name,filter_json''', (Jsonb(filters),chosen['id'])).fetchone()
+        else:
+            chosen = con.execute('''INSERT INTO saved_filters(id,telegram_id,name,filter_json) VALUES (%s,%s,%s,%s)
+                RETURNING id,name,filter_json''', (uuid.uuid4(),user,state['draft_name'],Jsonb(filters))).fetchone()
+    con.execute('UPDATE saved_filters SET provisional=false,updated_at=now() WHERE id=%s', (chosen['id'],))
+    _activate_filter(con,user,chosen)
+    return filters
 
 
 class ClientRepository:
@@ -75,15 +112,23 @@ class ClientRepository:
             _ready(con,user)
 
     def accept(self, user, document_id):
+        return self.confirm_document(user,document_id,True)
+
+    def confirm_document(self, user, document_id, accepted):
         with connect() as con:
-            client = con.execute('SELECT status FROM clients WHERE telegram_id=%s', (user,)).fetchone()
-            if not client or client['status'] != 'active':
+            client = con.execute('SELECT status FROM clients WHERE telegram_id=%s FOR UPDATE', (user,)).fetchone()
+            if not client or (accepted and client['status'] != 'active'):
                 raise PermissionError('Доступ ограничен.')
-            doc = con.execute('''SELECT d.kind FROM current_product_documents c
-              JOIN product_documents d ON d.id=c.document_id WHERE d.id=%s''', (document_id,)).fetchone()
-            if not doc or doc['kind'] not in ('terms','consent'):
+            current = con.execute('''SELECT kind FROM current_product_documents
+                WHERE document_id=%s AND kind IN ('terms','consent') FOR SHARE''', (document_id,)).fetchone()
+            if not current:
                 raise ValueError('Редакция документа изменилась. Откройте документы снова.')
-            con.execute('INSERT INTO product_document_acceptances(telegram_id,document_id) VALUES (%s,%s) ON CONFLICT DO NOTHING', (user,document_id))
+            docs = {doc['kind']:doc for doc in _documents(con,user)}
+            changed = docs[current['kind']]['accepted'] != accepted
+            if changed:
+                con.execute('''INSERT INTO product_document_decisions(telegram_id,document_id,accepted)
+                    VALUES (%s,%s,%s)''', (user,document_id,accepted))
+            return changed
 
     def state(self, user):
         with connect() as con:
@@ -154,23 +199,66 @@ class ClientRepository:
     def filters(self, user):
         with connect() as con:
             _ready(con,user)
-            return con.execute('SELECT id,name,filter_json FROM saved_filters WHERE telegram_id=%s AND deleted_at IS NULL ORDER BY updated_at DESC,id DESC LIMIT 30', (user,)).fetchall()
+            return con.execute('''SELECT id,name,filter_json FROM (
+                SELECT DISTINCT ON (filter_json) id,name,filter_json,updated_at FROM saved_filters
+                WHERE telegram_id=%s AND deleted_at IS NULL AND NOT provisional
+                ORDER BY filter_json,updated_at DESC,id DESC
+                ) recent ORDER BY updated_at DESC,id DESC LIMIT 10''', (user,)).fetchall()
+
+    def current_filter(self, user):
+        with connect() as con:
+            _ready(con,user)
+            state = con.execute('SELECT * FROM client_interface_state WHERE telegram_id=%s FOR UPDATE', (user,)).fetchone()
+            if not state['active_filter_id']:
+                row = con.execute('''SELECT id,name,filter_json FROM saved_filters
+                    WHERE telegram_id=%s AND deleted_at IS NULL
+                    ORDER BY provisional,updated_at DESC,id DESC LIMIT 1''', (user,)).fetchone()
+                if row:
+                    _activate_filter(con,user,row)
+                    state = con.execute('SELECT * FROM client_interface_state WHERE telegram_id=%s', (user,)).fetchone()
+            return state
+
+    def choose_specialty(self, user, identity):
+        chosen = self.class_by_id('occupation',identity)
+        filters = normalize({'occupation_ids':[identity]})
+        with connect() as con:
+            _ready(con,user)
+            con.execute('SELECT telegram_id FROM client_interface_state WHERE telegram_id=%s FOR UPDATE', (user,)).fetchone()
+            row = _matching_filter(con,user,filters)
+            if not row:
+                row = con.execute('''INSERT INTO saved_filters(id,telegram_id,name,filter_json,provisional)
+                    VALUES (%s,%s,%s,%s,true) RETURNING id,name,filter_json''',
+                    (uuid.uuid4(),user,chosen['name'][:80],Jsonb(filters))).fetchone()
+            con.execute('UPDATE saved_filters SET updated_at=now() WHERE id=%s', (row['id'],))
+            _activate_filter(con,user,row)
+
+    def rename_filter(self, user, name):
+        name = name.strip()
+        if not 1 <= len(name) <= 80:
+            raise ValueError('Название должно содержать от 1 до 80 символов.')
+        with connect() as con:
+            _ready(con,user)
+            state = con.execute('SELECT active_filter_id FROM client_interface_state WHERE telegram_id=%s FOR UPDATE', (user,)).fetchone()
+            con.execute('UPDATE saved_filters SET name=%s WHERE id=%s AND telegram_id=%s AND deleted_at IS NULL',
+                        (name,state['active_filter_id'],user))
+            con.execute('UPDATE client_interface_state SET draft_name=%s,awaiting=NULL WHERE telegram_id=%s', (name,user))
 
     def select_filter(self, user, identity):
         identity = uuid.UUID(str(identity))
         with connect() as con:
             _ready(con,user)
+            con.execute('SELECT telegram_id FROM client_interface_state WHERE telegram_id=%s FOR UPDATE', (user,)).fetchone()
             row = con.execute('SELECT * FROM saved_filters WHERE id=%s AND telegram_id=%s AND deleted_at IS NULL', (identity,user)).fetchone()
             if not row:
                 raise ValueError('Фильтр не найден.')
-            con.execute('''UPDATE client_interface_state SET active_filter_id=%s,editing_filter_id=%s,draft_filter=%s,
-                draft_name=%s,awaiting=NULL,wizard_step=NULL,updated_at=now() WHERE telegram_id=%s''',
-                (identity,identity,Jsonb(normalize(row['filter_json'])),row['name'],user))
+            con.execute('UPDATE saved_filters SET updated_at=now() WHERE id=%s', (identity,))
+            _activate_filter(con,user,row)
 
     def delete_filter(self, user, identity):
         identity = uuid.UUID(str(identity))
         with connect() as con:
             _ready(con,user)
+            con.execute('SELECT telegram_id FROM client_interface_state WHERE telegram_id=%s FOR UPDATE', (user,)).fetchone()
             row = con.execute('''UPDATE saved_filters SET deleted_at=now(),updated_at=now()
               WHERE id=%s AND telegram_id=%s AND deleted_at IS NULL RETURNING id''', (identity,user)).fetchone()
             if not row:
@@ -286,13 +374,10 @@ class ClientRepository:
             trial = not (paid or client['staff_role'])
             if trial and used >= 3:
                 raise PermissionError('Бесплатные подборки закончились. Посмотрите стоимость доступа.')
-            state = con.execute('SELECT * FROM client_interface_state WHERE telegram_id=%s', (user,)).fetchone()
+            state = con.execute('SELECT * FROM client_interface_state WHERE telegram_id=%s FOR UPDATE', (user,)).fetchone()
             if not state or not state['active_filter_id']:
                 raise ValueError('Сначала сохраните настройки поиска.')
-            chosen = con.execute('SELECT filter_json FROM saved_filters WHERE id=%s AND telegram_id=%s AND deleted_at IS NULL', (state['active_filter_id'],user)).fetchone()
-            if not chosen:
-                raise ValueError('Выберите сохранённый фильтр.')
-            filters = normalize(chosen['filter_json'])
+            filters = _search_filter(con,user,state)
             active = con.execute('SELECT result_set_id FROM active_result_set WHERE singleton=true').fetchone()
             if not active:
                 return None

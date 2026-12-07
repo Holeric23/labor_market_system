@@ -119,7 +119,9 @@ class Repository:
     def list_clients(self, actor):
         with connect() as con:
             _owner(con, actor)
-            return con.execute('SELECT * FROM clients ORDER BY created_at DESC, telegram_id DESC').fetchall()
+            return con.execute('''SELECT c.* FROM clients c
+                WHERE NOT EXISTS (SELECT 1 FROM staff s WHERE s.telegram_id=c.telegram_id AND s.active)
+                ORDER BY c.created_at DESC, c.telegram_id DESC''').fetchall()
 
     def public_settings(self):
         with connect() as con:

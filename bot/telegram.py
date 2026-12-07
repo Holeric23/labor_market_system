@@ -7,7 +7,7 @@ from html import escape
 from aiogram import F, Router, BaseMiddleware
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
-from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo,
+from aiogram.types import (ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo,
                            InlineQueryResultArticle, InputTextMessageContent, Message, CallbackQuery, InlineQuery)
 from database.client import ClientRepository, DOCUMENT_LABELS, REQUIRED
 from database.repository import Repository
@@ -36,14 +36,54 @@ def link(text, url):
     return {'text':text, 'url':url}
 
 
-def home_keyboard():
+def home_keyboard(has_filter=False):
+    filter_label = 'Сменить фильтр' if has_filter else 'Мои фильтры'
     return keyboard([[button('Найти вакансии','search')],
-                     [button('Мои фильтры','filters'),button('Сохранённое','saved')],
+                     [button(filter_label,'filters'),button('Сохранённое','saved')],
                      [button('Мой доступ','access')],
                      [button('Документы и помощь','documents')]])
 
 
 UNAVAILABLE = 'Извините, бот сейчас недоступен. Пожалуйста, попробуйте позже.'
+WELCOME = 'Привет, это ПРОЩЕ. Помогу найти вакансии по твоему направлению. Первые три подборки бесплатные.'
+SPECIALTY_PROMPT = 'Напишите название специальности, по которой хотите найти вакансии.'
+DOCUMENT_NUMBERS = {'terms':1, 'consent':2}
+FORMATS = {'remote':'Удалённо','onsite':'Офис','hybrid':'Гибрид'}
+CURRENCIES = {'RUB':'₽','USD':'$','EUR':'€'}
+PERIODS = {'month':'мес.','hour':'ч','year':'год'}
+
+
+def salary_label(filters):
+    amount = filters['salary_min']
+    if amount is None:
+        return 'без минимума по зарплате'
+    amount_text = format(amount, ',').replace(',', '\u202f').removesuffix('.0')
+    currency = CURRENCIES.get(filters['currency'],filters['currency'])
+    period = PERIODS.get(filters['salary_period'],filters['salary_period'])
+    label = f'от {amount_text} {currency}/{period}'
+    if filters['unknown'].get('salary') == 'include':
+        label += ', включая вакансии без суммы'
+    return label
+
+
+def history_labels(rows, names):
+    groups = {}
+    for row in rows:
+        filters = normalize(row['filter_json'])
+        details = (', '.join(names.get(value,str(value)) for value in filters['occupation_ids']) or 'любая специальность',
+                   FORMATS.get(filters['work_format'],filters['work_format'] or 'любой формат').casefold(),
+                   salary_label(filters),
+                   ', '.join(names.get(value,str(value)) for value in filters['skill_ids']) or 'без навыков')
+        groups.setdefault(row['name'].strip().casefold(),[]).append((row,details))
+    labels = {}
+    for group in groups.values():
+        differing = [len(set(values)) > 1 for values in zip(*(details for _,details in group))]
+        variants = [', '.join(value for value,show in zip(details,differing) if show) for _,details in group]
+        for position, ((row,_),variant) in enumerate(zip(group,variants),1):
+            if variants.count(variant) > 1:
+                variant = ', '.join(filter(None,(variant,f'вариант {position}')))
+            labels[row['id']] = f"{row['name'][:24]} ({variant})" if variant else row['name']
+    return labels
 
 
 class AvailabilityMiddleware(BaseMiddleware):
@@ -53,6 +93,8 @@ class AvailabilityMiddleware(BaseMiddleware):
         self.ui = ui
 
     async def __call__(self, handler, event, data):
+        if isinstance(event,CallbackQuery) and retraction_callback(event.data):
+            return await handler(event,data)
         user = event.from_user if isinstance(event, (Message, CallbackQuery, InlineQuery)) else None
         if user:
             try:
@@ -76,6 +118,11 @@ class AvailabilityMiddleware(BaseMiddleware):
             await event.answer([], cache_time=0, is_personal=True)
         elif isinstance(event, Message) and event.from_user and event.chat.type == 'private' and event.chat.id == event.from_user.id:
             await self.ui.menu(event,UNAVAILABLE)
+
+
+def retraction_callback(data):
+    parts = (data or '').split(':')
+    return len(parts) == 4 and parts[0] == 'doc' and parts[2] == '0'
 
 
 def make_router(settings):
@@ -105,33 +152,61 @@ def make_router(settings):
         rows.append([button('Главное меню','home')])
         return keyboard(rows)
 
-    async def home(message):
-        await ui.menu(message,'Привет, это ПРОЩЕ. Помогу найти вакансии по твоему направлению. Первые три подборки бесплатные.', reply_markup=home_keyboard())
+    async def home(message, user, state=None):
+        if state is None:
+            try:
+                state = await run(clients.current_filter,user)
+            except (PermissionError,ValueError):
+                state = None
+        await ui.menu(message,'Что хотите сделать?',reply_markup=home_keyboard(bool(state and state['active_filter_id'])))
 
-    async def documents(message, user):
+    async def edit_retained(message, text, rows):
+        try:
+            await message.edit_text(text,reply_markup=keyboard(rows),parse_mode=None)
+        except TelegramBadRequest as exc:
+            if 'message is not modified' not in str(exc).casefold():
+                await ui.delivery(message,text,reply_markup=keyboard(rows),parse_mode=None)
+
+    async def documents(message, user, intent='home', *, edit=False):
         docs = {item['kind']:item for item in await run(clients.documents,user)}
-        rows = [[link(DOCUMENT_LABELS[kind],docs[kind]['url'])] for kind in ('terms','privacy','consent','offer') if kind in docs]
+        rows = []
+        for kind in ('terms','consent','privacy','offer'):
+            if kind in docs:
+                prefix = f'{DOCUMENT_NUMBERS[kind]}) ' if kind in DOCUMENT_NUMBERS else ''
+                rows.append([link(prefix+DOCUMENT_LABELS[kind],docs[kind]['url'])])
+        confirmed = False
         if any(kind not in docs for kind in REQUIRED):
             text = 'Документов пока нет.' if not docs else 'Документы пока опубликованы не полностью.'
-        elif not docs['terms']['accepted']:
-            text = 'Перед началом ознакомьтесь с условиями использования.'
-            rows.append([button('Принимаю условия',f"accept:{docs['terms']['id']}")])
-        elif not docs['consent']['accepted']:
-            text = 'Ознакомьтесь с согласием на обработку персональных данных и политикой.'
-            rows.append([button('Даю согласие',f"accept:{docs['consent']['id']}")])
         else:
-            text = 'Документы и помощь. Вы можете открыть актуальные редакции в любое время.'
-            state = await run(clients.state,user)
-            if state['pending_token_hash']:
-                rows.append([button('Активировать доступ','activate')])
-            rows.append([button('Продолжить','begin')])
+            confirmed = all(docs[kind]['accepted'] for kind in DOCUMENT_NUMBERS)
+            text = ('Оба документа подтверждены. Чтобы отозвать подтверждение, нажмите соответствующую кнопку ещё раз.'
+                    if confirmed else 'Откройте документы 1 и 2 и подтвердите каждый, чтобы пользоваться поиском.')
+            for kind, label in (('terms','Принимаю условия'),('consent','Даю согласие')):
+                doc = docs[kind]
+                number = DOCUMENT_NUMBERS[kind]
+                action = f'{number}) {label}'
+                if doc['accepted']:
+                    action = f'✓ {number}) Отозвать подтверждение' if kind == 'terms' else f'✓ {number}) Отозвать согласие'
+                next_intent = 'home' if confirmed else intent
+                rows.append([button(action,f"doc:{doc['id']}:{int(not doc['accepted'])}:{next_intent}")])
+            if confirmed and intent == 'home':
+                try:
+                    state = await run(clients.state,user)
+                except PermissionError:
+                    state = None
+                if state and state['pending_token_hash']:
+                    rows.append([button('Активировать доступ','activate')])
         config = await run(clients.settings)
         if config['manager_url']:
             rows.append([link('Связаться с поддержкой',config['manager_url'])])
         rows.append([button('Главное меню','home')])
-        await ui.menu(message,text,reply_markup=keyboard(rows))
+        if edit:
+            await edit_retained(message,text,rows)
+        else:
+            await ui.delivery(message,text,reply_markup=keyboard(rows))
+        return confirmed
 
-    async def require_ready(message, user):
+    async def require_ready(message, user, intent='home'):
         try:
             await run(clients.ready,user)
             return True
@@ -140,61 +215,59 @@ def make_router(settings):
             if 'ограничен' in str(exc):
                 await ui.menu(message,str(exc),reply_markup=await contact_keyboard())
             else:
-                await documents(message,user)
+                await documents(message,user,intent)
         except ValueError as exc:
             log_error(logger,'Client documents unavailable',exc,level=logging.WARNING)
-            await documents(message,user)
+            await documents(message,user,intent)
         return False
 
+    async def specialty_prompt(message, *, retry=False):
+        text = SPECIALTY_PROMPT + (' Совпадений нет. Попробуйте другое название.' if retry else '')
+        await ui.menu(message,text,reply_markup=ForceReply(input_field_placeholder='Например, графический дизайнер'))
+
+    async def begin(message, user):
+        state = await run(clients.current_filter,user)
+        if state['pending_token_hash']:
+            await activation_prompt(message)
+        elif state['active_filter_id']:
+            await home(message,user,state)
+        else:
+            await specialty_prompt(message)
+
+    async def activation_prompt(message):
+        await ui.menu(message,'Доступ готов к активации.',reply_markup=keyboard([
+            [button('Активировать доступ','activate')],[button('Главное меню','home')]]))
+
     async def filter_menu(message, user):
-        state = await run(clients.state,user)
+        state = await run(clients.current_filter,user)
+        if not state['active_filter_id']:
+            await specialty_prompt(message)
+            return
         f = normalize(state['draft_filter'])
         classes = await run(clients.class_names,f['occupation_ids']+f['skill_ids'])
         names = {item['id']:item['name'] for item in classes}
         occupation = ', '.join(names.get(i,str(i)) for i in f['occupation_ids']) or 'Не важно'
         skills = ', '.join(names.get(i,str(i)) for i in f['skill_ids']) or 'Не важно'
-        formats = {'remote':'Удалённо','onsite':'Офис','hybrid':'Гибрид',None:'Не важно'}
-        salary = f"от {f['salary_min']:g} {f['currency']} / {f['salary_period']}" if f['salary_min'] is not None else 'Не важно'
+        salary = salary_label(f)
         text = (f"Настройки поиска: {state['draft_name']}\n\nСпециальность: {occupation}\n"
-                f"Формат: {formats.get(f['work_format'],f['work_format'])}\nЗарплата: {salary}\nНавыки: {skills}")
-        rows = [[button('Специальность','edit:occupation'),button('Формат','edit:format')],
+                f"Формат: {FORMATS.get(f['work_format'],f['work_format'] or 'Не важно')}\nЗарплата: {salary}\nНавыки: {skills}")
+        rows = [[button('Найти вакансии','search')],
+                [button('Специальность','edit:occupation'),button('Формат','edit:format')],
                 [button('Зарплата','salary:settings'),button('Навыки','edit:skill')],
                 [button('Название фильтра','edit:name')],
-                [button('Сохранить как новый','filter:save')]]
-        if state['editing_filter_id']:
-            rows.append([button('Обновить выбранный фильтр','filter:update')])
-            rows.append([button('Удалить этот фильтр',f"filter:delete:{state['editing_filter_id'].hex}")])
-        rows.extend([[button('Мои фильтры','filters')],[button('Главное меню','home')]])
+                [button('История фильтров','filter:history')],[button('Главное меню','home')]]
         await ui.menu(message,text,reply_markup=keyboard(rows))
 
-    async def filter_list(message, user):
+    async def filter_history(message, user):
         rows = await run(clients.filters,user)
-        buttons = [[button(row['name'],f"filter:select:{row['id'].hex}")] for row in rows]
-        buttons.extend([[button('Создать фильтр','filter:new')],[button('Изменить текущий','filter:edit')],[button('Главное меню','home')]])
-        await ui.menu(message,'Мои фильтры. Выберите сохранённый фильтр или создайте новый.' if rows else 'Сохранённых фильтров пока нет.',reply_markup=keyboard(buttons))
-
-    async def wizard(message, user, step):
-        await run(clients.wizard_step,user,step)
-        if step == 4:
-            await filter_menu(message,user)
-            return
-        if step == 0:
-            text = '1 из 4. Какую специальность ищете?'
-            rows = [[button('Указать специальность','edit:occupation')],[button('Пропустить','clear:occupation')]]
-        elif step == 1:
-            text = '2 из 4. Какой формат работы подходит?'
-            rows = [[button('Удалённо','format:remote'),button('Офис','format:onsite')],
-                    [button('Гибрид','format:hybrid'),button('Не важно','format:any')]]
-        elif step == 2:
-            text = '3 из 4. Укажите минимальную оплату или пропустите этот шаг.'
-            rows = [[button('Указать зарплату','edit:salary')],[button('Пропустить','clear:salary')]]
-        else:
-            text = '4 из 4. Хотите уточнить навыки?'
-            rows = [[button('Добавить навык','edit:skill')],[button('Пропустить','clear:skill')]]
-        if step > 0:
-            rows.append([button('Назад',f'wizard:{step-1}')])
-        rows.append([button('Отмена','wizard:cancel')])
-        await ui.menu(message,text,reply_markup=keyboard(rows))
+        ids = sorted({value for row in rows for kind in ('occupation_ids','skill_ids')
+                      for value in row['filter_json'].get(kind,[])})
+        classes = await run(clients.class_names,ids)
+        labels = history_labels(rows,{item['id']:item['name'] for item in classes})
+        buttons = [[button(labels[row['id']],f"filter:select:{row['id'].hex}")] for row in rows]
+        buttons.append([button('Другая специальность','edit:occupation'),button('К настройкам','filter:edit')])
+        text = 'История фильтров. Выберите вариант для следующего поиска.' if rows else 'Здесь появятся настройки, с которыми вы искали вакансии.'
+        await ui.menu(message,text,reply_markup=keyboard(buttons))
 
     async def access(message, user):
         value = await run(clients.status,user)
@@ -215,7 +288,7 @@ def make_router(settings):
         rows.extend([[button('Документы','documents')],[button('Главное меню','home')]])
         await ui.menu(message,description,reply_markup=keyboard(rows))
 
-    async def card(message, user, identity, ordinal):
+    async def card(message, user, identity, ordinal, *, edit=False):
         item = await run(clients.item,user,identity,ordinal)
         if not item:
             raise ValueError('Вакансия недоступна.')
@@ -230,18 +303,28 @@ def make_router(settings):
         rows.append([button('Не подходит',f'reason:{key}:{ordinal}'),button('Уже откликнулся',f'mark:applied:{key}:{ordinal}')])
         rows.append([button('К подборке',f'selection:{key}'),button('Сохранённое','saved')])
         rows.append([button('Главное меню','home')])
-        await ui.delivery(message,text,reply_markup=keyboard(rows),parse_mode=None)
+        if edit:
+            await edit_retained(message,text,rows)
+        else:
+            await ui.delivery(message,text,reply_markup=keyboard(rows),parse_mode=None)
+
+    async def after_vacancy_action(message, user, identity, ordinal, text):
+        rows = [[button('К подборке',f'selection:{identity.hex}')]]
+        items = await run(clients.selection,user,identity)
+        next_item = next((item for item in items if item['ordinal'] > ordinal),None)
+        if next_item:
+            rows[0].insert(0,button('Следующая вакансия',f"card:{identity.hex}:{next_item['ordinal']}"))
+        rows.append([button('Главное меню','home')])
+        await ui.menu(message,text,reply_markup=keyboard(rows))
 
     async def search(message, user):
-        state = await run(clients.state,user)
+        state = await run(clients.current_filter,user)
         if not state['active_filter_id']:
-            if await run(clients.filters,user):
-                await filter_list(message,user)
-            elif state['wizard_step'] is not None:
-                await wizard(message,user,state['wizard_step'])
+            status = await run(clients.status,user)
+            if not (status['paid'] or status['staff'] or status['remaining']):
+                await access(message,user)
             else:
-                await run(clients.new_draft,user)
-                await wizard(message,user,0)
+                await specialty_prompt(message)
             return
         try:
             selection = await run(clients.prepare_selection,user,message.message_id,check_posts)
@@ -267,7 +350,11 @@ def make_router(settings):
             text += '\n\nЭто последняя бесплатная подборка. Условия доступа можно посмотреть в меню.'
         choices = [button(str(i),f"card:{selection['id'].hex}:{i}") for i in range(1,len(lines)+1)]
         rows = [choices[i:i+5] for i in range(0,len(choices),5)]
-        rows.append([button('Найти ещё','search')])
+        if selection['trial'] and selection['number'] == 3:
+            rows.append([button('Посмотреть стоимость','access')])
+        else:
+            rows.append([button('Найти ещё','search')])
+        rows.append([button('Сменить фильтр','filters')])
         rows.append([button('Мой доступ','access'),button('Главное меню','home')])
         try:
             sent = await ui.delivery(message,text,reply_markup=keyboard(rows),parse_mode='HTML')
@@ -279,26 +366,52 @@ def make_router(settings):
             raise
         await run(clients.finish_selection,user,selection['id'],'delivered',sent.message_id)
 
+    async def continue_after_documents(message, user, intent):
+        if not await require_ready(message,user,intent):
+            return
+        if intent == 'activate':
+            await activation_prompt(message)
+        elif intent == 'search':
+            await search(message,user)
+        elif intent == 'filters':
+            await filter_menu(message,user)
+        elif intent == 'begin':
+            await begin(message,user)
+        elif intent == 'resume':
+            await home(message,user)
+
     @router.message(Command('start','help','menu'))
     async def start(message):
         if not private(message,message.from_user):
             return
-        await run(clients.register,message.from_user.id,message.from_user.first_name,message.from_user.last_name,message.from_user.username)
+        user = message.from_user.id
+        await run(clients.register,user,message.from_user.first_name,message.from_user.last_name,message.from_user.username)
         args = (message.text or '').split(maxsplit=1)
         if len(args) == 2 and args[1].startswith('grant_'):
             try:
-                await run(clients.remember_activation,message.from_user.id,args[1][6:])
-                if await require_ready(message,message.from_user.id):
-                    await ui.menu(message,'Доступ готов к активации.',reply_markup=keyboard([[button('Активировать доступ','activate')],[button('Главное меню','home')]]))
+                await run(clients.remember_activation,user,args[1][6:])
+                if await require_ready(message,user,'activate'):
+                    await activation_prompt(message)
             except ValueError as exc:
                 log_error(logger,'Activation link rejected',exc,level=logging.WARNING)
                 await ui.menu(message,str(exc),reply_markup=await contact_keyboard())
             return
-        if await run(repository.staff_role,message.from_user.id,settings.owner_ids):
-            await ui.menu(message,'Привет, это ПРОЩЕ. Доступ для команды открыт.',reply_markup=home_keyboard())
+        if await run(repository.staff_role,user,settings.owner_ids):
+            state = await run(clients.current_filter,user)
+            await ui.menu(message,'Привет, это ПРОЩЕ. Доступ для команды открыт.',
+                          reply_markup=home_keyboard(bool(state['active_filter_id'])))
             return
-        await ui.menu(message,'Привет, это ПРОЩЕ. Помогу найти вакансии по твоему направлению. Первые три подборки бесплатные.',
-            reply_markup=keyboard([[button('Начать','begin')],[button('Как это работает','how')],[button('Документы и помощь','documents')]]))
+        try:
+            await run(clients.ready,user)
+        except (ValueError,PermissionError):
+            await ui.menu(message,WELCOME,reply_markup=keyboard([
+                [button('Начать','begin')],[button('Как это работает','how')],[button('Документы и помощь','documents')]]))
+        else:
+            state = await run(clients.current_filter,user)
+            if state['pending_token_hash']:
+                await activation_prompt(message)
+            else:
+                await home(message,user,state)
 
     @router.inline_query()
     async def issue_inline(query):
@@ -346,58 +459,70 @@ def make_router(settings):
         await run(clients.register,user,query.from_user.first_name,query.from_user.last_name,query.from_user.username)
         try:
             if data == 'home':
-                await home(message); return
+                await home(message,user); return
             if data == 'how':
                 await ui.menu(message,'Настройте поиск и получите три бесплатные подборки. После этого можно подключить платный доступ через менеджера.',
                     reply_markup=keyboard([[button('Начать','begin')],[button('Документы и помощь','documents')]])); return
             if data == 'documents':
                 await documents(message,user); return
+            if data == 'documents:resume':
+                await documents(message,user,'resume'); return
+            if data.startswith('doc:'):
+                _, document_id, decision, intent = data.split(':')
+                if decision not in ('0','1') or intent not in ('home','begin','search','filters','activate','resume'):
+                    raise ValueError('Неизвестное действие с документом.')
+                accepted = decision == '1'
+                try:
+                    changed = await run(clients.confirm_document,user,int(document_id),accepted)
+                except ValueError:
+                    await documents(message,user,intent)
+                    return
+                next_intent = intent if accepted else 'resume'
+                confirmed = await documents(message,user,next_intent,edit=True)
+                if changed and not accepted:
+                    await ui.menu(message,'Подтверждение отозвано. Для поиска снова подтвердите оба документа.',
+                                  reply_markup=keyboard([[button('К подтверждениям','documents:resume')]]))
+                elif changed and confirmed and intent != 'home':
+                    await continue_after_documents(message,user,intent)
+                return
             if data.startswith('accept:'):
                 await run(clients.accept,user,int(data.split(':')[1]))
-                await documents(message,user); return
+                if await documents(message,user,'begin'):
+                    await continue_after_documents(message,user,'begin')
+                return
             if data == 'services':
-                await home(message); return
-            if not await require_ready(message,user):
+                await home(message,user); return
+            intent = data if data in ('begin','search','activate','filters') else 'home'
+            if not await require_ready(message,user,intent):
                 return
             if data == 'begin':
-                state = await run(clients.state,user)
-                if state['wizard_step'] is not None:
-                    await wizard(message,user,state['wizard_step'])
-                elif state['active_filter_id']:
-                    await filter_list(message,user)
-                else:
-                    await run(clients.new_draft,user); await wizard(message,user,0)
+                await begin(message,user)
             elif data == 'activate':
                 end = await run(clients.redeem_activation,user)
-                await ui.menu(message,'Доступ подключён до '+end.strftime('%d.%m.%Y %H:%M UTC')+'.',reply_markup=home_keyboard())
+                state = await run(clients.current_filter,user)
+                label = 'Найти вакансии' if state['active_filter_id'] else 'Настроить поиск'
+                await ui.menu(message,'Доступ подключён до '+end.strftime('%d.%m.%Y %H:%M UTC')+'.',
+                              reply_markup=keyboard([[button(label,'search')],[button('Главное меню','home')]]))
             elif data == 'filters':
-                await filter_list(message,user)
-            elif data == 'filter:new':
-                await run(clients.new_draft,user)
-                await wizard(message,user,0)
-            elif data == 'wizard:cancel':
-                await run(clients.wizard_step,user,None); await filter_list(message,user)
-            elif data.startswith('wizard:'):
-                await wizard(message,user,int(data.split(':')[1]))
-            elif data == 'filter:edit':
-                state = await run(clients.state,user)
-                await run(clients.draft,user,state['draft_filter'])
                 await filter_menu(message,user)
-            elif data == 'filter:save':
-                await run(clients.save_filter,user)
-                await ui.menu(message,'Фильтр сохранён и выбран для поиска.',reply_markup=keyboard([[button('Найти вакансии','search')],[button('Мои фильтры','filters')]]))
-            elif data == 'filter:update':
-                await run(clients.update_filter,user)
-                await ui.menu(message,'Фильтр обновлён.',reply_markup=keyboard([[button('Найти вакансии','search')],[button('Мои фильтры','filters')]]))
+            elif data == 'filter:history':
+                await filter_history(message,user)
+            elif data in ('filter:new','edit:occupation','clear:occupation'):
+                await specialty_prompt(message)
+            elif data in ('filter:edit','filter:save','filter:update') or data.startswith('wizard:'):
+                state = await run(clients.current_filter,user)
+                if state['awaiting']:
+                    await run(clients.draft,user,state['draft_filter'])
+                await filter_menu(message,user)
             elif data.startswith('filter:select:'):
                 await run(clients.select_filter,user,uuid.UUID(hex=data.split(':')[2]))
-                await ui.menu(message,'Фильтр выбран.',reply_markup=keyboard([[button('Найти вакансии','search')],[button('Изменить фильтр','filter:edit')],[button('Мои фильтры','filters')]]))
+                await filter_menu(message,user)
             elif data.startswith('filter:delete:'):
                 key = uuid.UUID(hex=data.split(':')[2]).hex
                 await ui.menu(message,'Удалить этот сохранённый фильтр?',reply_markup=keyboard([[button('Да, удалить',f'filter:confirmdelete:{key}'),button('Назад','filter:edit')]]))
             elif data.startswith('filter:confirmdelete:'):
                 await run(clients.delete_filter,user,uuid.UUID(hex=data.split(':')[2]))
-                await ui.menu(message,'Фильтр удалён.',reply_markup=keyboard([[button('Мои фильтры','filters')],[button('Главное меню','home')]]))
+                await filter_menu(message,user)
             elif data == 'edit:format':
                 await ui.menu(message,'Выберите формат работы:',reply_markup=keyboard([[button('Удалённо','format:remote'),button('Офис','format:onsite')],[button('Гибрид','format:hybrid'),button('Не важно','format:any')],[button('Назад','filter:edit')]]))
             elif data.startswith('format:'):
@@ -406,8 +531,7 @@ def make_router(settings):
                     raise ValueError('Некорректный формат.')
                 state = await run(clients.state,user); draft = normalize(state['draft_filter']); draft['work_format'] = None if value == 'any' else value
                 await run(clients.draft,user,draft)
-                if state['wizard_step'] == 1: await wizard(message,user,2)
-                else: await filter_menu(message,user)
+                await filter_menu(message,user)
             elif data == 'salary:settings':
                 state = await run(clients.state,user); draft = normalize(state['draft_filter'])
                 missing = draft['unknown'].get('salary','exclude') == 'include'
@@ -420,7 +544,10 @@ def make_router(settings):
             elif data.startswith(('currency:','period:')) or data == 'salary:toggle':
                 state = await run(clients.state,user); draft = normalize(state['draft_filter'])
                 if data == 'salary:toggle':
-                    draft['unknown']['salary'] = 'exclude' if draft['unknown'].get('salary') == 'include' else 'include'
+                    if draft['unknown'].get('salary') == 'include':
+                        draft['unknown'].pop('salary')
+                    else:
+                        draft['unknown']['salary'] = 'include'
                 else:
                     key,value = data.split(':')
                     allowed = {'currency':('RUB','USD','EUR'),'period':('month','hour','year')}
@@ -428,36 +555,37 @@ def make_router(settings):
                         raise ValueError('Сначала укажите сумму.')
                     draft['currency' if key == 'currency' else 'salary_period'] = value
                 await run(clients.draft,user,draft)
-                await ui.menu(message,'Настройки зарплаты обновлены.',reply_markup=keyboard([[button('Продолжить настройку зарплаты','salary:settings')],[button('К фильтру','filter:edit')]]))
+                await filter_menu(message,user)
             elif data.startswith('edit:'):
                 kind = data.split(':')[1]
-                if kind not in ('occupation','skill','salary','name'):
+                if kind not in ('skill','salary','name'):
                     raise ValueError('Неизвестное поле.')
                 state = await run(clients.state,user)
                 await run(clients.draft,user,state['draft_filter'],awaiting=kind)
-                prompt = {'occupation':'Введите название специальности.','skill':'Введите название навыка.','salary':'Введите минимальную зарплату целым числом. Затем можно выбрать валюту и период.','name':'Введите название фильтра.'}[kind]
-                back = f"wizard:{state['wizard_step']}" if state['wizard_step'] is not None else 'filter:edit'
-                await ui.menu(message,prompt,reply_markup=keyboard([[button('Не важно','clear:'+kind),button('Назад',back)]]))
+                prompt = {'skill':'Введите название навыка.','salary':'Введите минимальную зарплату целым числом. Затем можно выбрать валюту и период.','name':'Введите название фильтра.'}[kind]
+                rows = [[button('Назад','filter:edit')]]
+                if kind != 'name':
+                    rows[0].insert(0,button('Не важно','clear:'+kind))
+                await ui.menu(message,prompt,reply_markup=keyboard(rows))
             elif data.startswith('clear:'):
                 kind = data.split(':')[1]; state = await run(clients.state,user); draft = normalize(state['draft_filter'])
-                if kind == 'occupation': draft['occupation_ids'] = []
-                elif kind == 'skill': draft['skill_ids'] = []
-                elif kind == 'salary': draft.update(salary_min=None,currency=None,salary_period=None)
+                if kind == 'skill': draft['skill_ids'] = []
+                elif kind == 'salary':
+                    draft.update(salary_min=None,currency=None,salary_period=None)
+                    draft['unknown'].pop('salary',None)
                 elif kind != 'name': raise ValueError('Неизвестное поле.')
                 await run(clients.draft,user,draft)
-                if state['wizard_step'] is not None:
-                    await wizard(message,user,min(4,state['wizard_step']+1))
-                else: await filter_menu(message,user)
+                await filter_menu(message,user)
             elif data.startswith('choose:'):
                 _,kind,raw = data.split(':'); identity = int(raw)
-                chosen = await run(clients.class_by_id,kind,identity)
-                state = await run(clients.state,user); draft = normalize(state['draft_filter'])
-                if kind == 'occupation': draft['occupation_ids'] = [chosen['id']]
-                else: draft['skill_ids'] = sorted(set(draft['skill_ids']+[chosen['id']]))
-                await run(clients.draft,user,draft)
-                if state['wizard_step'] is not None:
-                    await wizard(message,user,min(4,state['wizard_step']+1))
-                else: await filter_menu(message,user)
+                if kind == 'occupation':
+                    await run(clients.choose_specialty,user,identity)
+                else:
+                    chosen = await run(clients.class_by_id,kind,identity)
+                    state = await run(clients.state,user); draft = normalize(state['draft_filter'])
+                    draft['skill_ids'] = sorted(set(draft['skill_ids']+[chosen['id']]))
+                    await run(clients.draft,user,draft)
+                await filter_menu(message,user)
             elif data == 'search':
                 await search(message,user)
             elif data == 'access':
@@ -490,18 +618,16 @@ def make_router(settings):
                 await ui.menu(message,'Почему вакансия не подошла?',reply_markup=keyboard([[button('Специализация',f'hide:{key}:{ordinal}:specialty'),button('Оплата',f'hide:{key}:{ordinal}:salary')],[button('Опыт',f'hide:{key}:{ordinal}:experience'),button('Формат',f'hide:{key}:{ordinal}:format')],[button('Другое',f'hide:{key}:{ordinal}:other')],[button('Назад',f'card:{key}:{ordinal}')]]))
             elif data.startswith('hide:'):
                 _,key,ordinal,reason = data.split(':'); await run(clients.mark,user,uuid.UUID(hex=key),int(ordinal),'hide',reason)
-                await ui.menu(message,'Вакансия скрыта. Можно изменить фильтр для следующих подборок.',reply_markup=keyboard([[button('Изменить фильтр','filter:edit')],[button('Главное меню','home')]]))
+                await after_vacancy_action(message,user,uuid.UUID(hex=key),int(ordinal),'Вакансия скрыта.')
             elif data.startswith('mark:'):
                 _,action,key,ordinal = data.split(':'); identity=uuid.UUID(hex=key)
                 await run(clients.mark,user,identity,int(ordinal),action)
                 if action in ('save','unsave'):
-                    await card(message,user,identity,int(ordinal)); return
-                text = {'save':'Вакансия сохранена.','unsave':'Вакансия убрана из сохранённого.','applied':'Отметили, что вы откликнулись.'}[action]
-                rows = [[button('К вакансии',f'card:{key}:{ordinal}')]]
-                rows.append([button('Главное меню','home')])
-                await ui.menu(message,text,reply_markup=keyboard(rows))
+                    await card(message,user,identity,int(ordinal),edit=True)
+                else:
+                    await after_vacancy_action(message,user,identity,int(ordinal),'Отметили, что вы откликнулись.')
             else:
-                await home(message)
+                await home(message,user)
         except (ValueError,PermissionError,KeyError,TypeError,OverflowError) as exc:
             log_error(logger,'Telegram action rejected',exc,level=logging.WARNING)
             await ui.menu(message,str(exc) or 'Не удалось выполнить действие.',reply_markup=keyboard([[button('Главное меню','home')]]))
@@ -515,26 +641,35 @@ def make_router(settings):
         if not await require_ready(message,user):
             return
         try:
-            state = await run(clients.state,user); kind = state['awaiting']; value = (message.text or '').strip()
+            state = await run(clients.current_filter,user); kind = state['awaiting']; value = (message.text or '').strip()
+            reply = message.reply_to_message
+            if (not state['active_filter_id'] or
+                (reply and reply.from_user and reply.from_user.id == message.bot.id and
+                 (reply.text or '').startswith(SPECIALTY_PROMPT))):
+                kind = 'occupation'
             draft = normalize(state['draft_filter'])
             if kind in ('occupation','skill'):
                 if not value or len(value)>160: raise ValueError('Введите название длиной до 160 символов.')
                 rows = await run(repository.find_classes,kind,value)
+                if not rows and kind == 'occupation':
+                    await specialty_prompt(message,retry=True)
+                    return
                 choices = [[button(row['name'][:50],f"choose:{kind}:{row['id']}")] for row in rows[:10]]
-                back = f"wizard:{state['wizard_step']}" if state['wizard_step'] is not None else 'filter:edit'
-                choices.append([button('Назад',back)])
+                if kind == 'occupation':
+                    choices.append([button('Другая специальность','edit:occupation')])
+                choices.append([button('Назад','filter:edit' if state['active_filter_id'] else 'home')])
                 await ui.menu(message,'Выберите подходящий вариант:' if rows else 'Совпадений нет. Попробуйте другое название.',reply_markup=keyboard(choices))
             elif kind == 'salary':
                 number = int(value.replace(' ',''))
                 if not 0 <= number <= 1000000000: raise ValueError('Введите сумму от 0 до 1 000 000 000.')
-                draft.update(salary_min=number,currency='RUB',salary_period='month')
+                draft.update(salary_min=number,currency=draft['currency'] or 'RUB',
+                             salary_period=draft['salary_period'] or 'month')
                 await run(clients.draft,user,draft)
-                if state['wizard_step'] == 2: await wizard(message,user,3)
-                else: await filter_menu(message,user)
+                await filter_menu(message,user)
             elif kind == 'name':
-                await run(clients.draft,user,draft,name=value); await filter_menu(message,user)
+                await run(clients.rename_filter,user,value); await filter_menu(message,user)
             else:
-                await home(message)
+                await home(message,user)
         except (ValueError,PermissionError,TypeError) as exc:
             log_error(logger,'Telegram input rejected',exc,level=logging.WARNING)
             await ui.menu(message,str(exc) or 'Не удалось обработать ответ.',reply_markup=keyboard([[button('Назад','filter:edit')]]))
