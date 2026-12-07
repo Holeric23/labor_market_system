@@ -40,7 +40,7 @@ async def batches(source, mode):
             client = TelegramClient(str(session),int(api_id),api_hash,timeout=30,connection_retries=2)
             try:
                 await client.connect()
-                if not await client.is_user_authorized():
+                if not await client.get_me():
                     raise ValueError('Telegram-сессия парсера не авторизована')
                 async for batch in parser.managed_batches(client,source['name'],source['address'],mode,cursor,parameters):
                     yield batch

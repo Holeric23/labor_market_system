@@ -7,6 +7,7 @@ import uuid
 from datetime import timezone
 from psycopg.types.json import Jsonb
 from database.connection import connect
+from database.vacancy_text import visible_title
 
 
 def stage_batch(con, source, run_id, batch, job_id=None):
@@ -23,6 +24,8 @@ def stage_batch(con, source, run_id, batch, job_id=None):
         posts = {post.url:post for post in batch.publications}
         urls, texts, dates = [], [], []
         for publication in posts.values():
+            if not visible_title(publication.text or ''):
+                continue
             published_at = publication.published_at
             if published_at and (published_at.tzinfo is None or published_at.utcoffset() is None):
                 published_at = None

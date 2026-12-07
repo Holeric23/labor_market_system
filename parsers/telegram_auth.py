@@ -12,6 +12,8 @@ from parsers.session_guard import session_guard, SessionBusyError
 
 logger = logging.getLogger(__name__)
 
+SESSION_LOSS_ERRORS = {'AuthKeyUnregisteredError','SessionRevokedError','SessionExpiredError',
+                       'AuthKeyDuplicatedError','UserDeactivatedError','UserDeactivatedBanError'}
 
 class LoginError(Exception):
     pass
@@ -314,6 +316,27 @@ class TelegramLogin:
             self.expiry_task.cancel()
             self.expiry_task = None
         return {'stage':'session_present'}
+
+    async def probe_session(self):
+        """Check authorization while the collection worker is idle, without exposing account details."""
+        if not self.session_file.is_file():
+            return 'disconnected'
+        try:
+            with session_guard():
+                client = self._make_client(self.session_file)
+                try:
+                    async with asyncio.timeout(10):
+                        await client.connect()
+                        return 'connected' if await client.get_me() else 'disconnected'
+                finally:
+                    await client.disconnect()
+        except SessionBusyError:
+            return 'checking'
+        except Exception as exc:
+            if type(exc).__name__ in SESSION_LOSS_ERRORS:
+                return 'disconnected'
+            logger.warning('Parser session probe failed: %s',type(exc).__name__)
+            return 'error'
 
     async def check(self, actor):
         async with self.lock:

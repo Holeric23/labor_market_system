@@ -223,10 +223,42 @@ def is_cancelled(job_id):
         return bool(row and row['cancel_requested'])
 
 
-def heartbeat():
+def heartbeat(session_state=None):
     with connect() as con:
-        con.execute('''INSERT INTO collection_worker_status(singleton,last_seen_at) VALUES (true,now())
-          ON CONFLICT(singleton) DO UPDATE SET last_seen_at=excluded.last_seen_at''')
+        con.execute('''INSERT INTO collection_worker_status(singleton,last_seen_at,session_state) VALUES (true,now(),%s)
+          ON CONFLICT(singleton) DO UPDATE SET last_seen_at=excluded.last_seen_at,
+          session_state=COALESCE(excluded.session_state,collection_worker_status.session_state)''',(session_state,))
+
+
+def set_worker_error(error):
+    with connect() as con:
+        con.execute('UPDATE collection_worker_status SET worker_error=%s WHERE singleton',(error,))
+
+
+def worker_indicator(actor):
+    with connect() as con:
+        _owner(con,actor)
+        worker = con.execute("""SELECT last_seen_at > now()-interval '60 seconds' AS online,session_state,worker_error
+          FROM collection_worker_status WHERE singleton""").fetchone()
+        if not worker or not worker['online']:
+            return 'offline', ''
+        if worker['worker_error']:
+            return 'error','Сбой очереди · '+worker['worker_error']
+        state = worker['session_state']
+        if state=='disconnected':
+            return 'disconnected','Подключите аккаунт Telegram.'
+        job = con.execute("""SELECT j.status,j.error,j.cancel_requested,s.name FROM collection_jobs j
+          JOIN sources s ON s.id=j.source_id WHERE j.started_at IS NOT NULL
+          ORDER BY (j.status='running') DESC,j.started_at DESC LIMIT 1""").fetchone()
+        if job and job['status']=='running':
+            return ('stopping' if job['cancel_requested'] else 'running'), job['name']
+        if state=='error':
+            return 'error','Не удалось проверить соединение с Telegram.'
+        if job and job['status']=='failed':
+            return 'error',f"Последний сбор · {job['name']} · {job['error'] or 'Причина не указана'}"
+        if state!='connected':
+            return 'checking',''
+        return 'idle',''
 
 
 def recover_interrupted():

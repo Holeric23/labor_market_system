@@ -1,5 +1,9 @@
-  <p>Исполнитель: {% if worker_online %}работает{% else %}не отвечает — задания останутся в очереди до запуска контейнера парсера{% endif %}.</p>
 <h3>Прогресс по каналам</h3>
+<p class="worker-status" data-state="{{ worker_status }}">
+  <strong>{{ {'idle':'Простаивает','running':'Работает','stopping':'Останавливается',
+    'error':'Столкнулся с ошибкой','disconnected':'Не подключён','offline':'Исполнитель недоступен',
+    'checking':'Проверка подключения'}[worker_status] }}</strong>{% if worker_detail %} · {{ worker_detail }}{% endif %}
+</p>
 {% for channel in channels %}
   <div class="channel-progress">
     <strong>{{ channel.name }}</strong>

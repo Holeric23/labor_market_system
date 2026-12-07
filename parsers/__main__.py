@@ -14,6 +14,7 @@ from database.diagnostics import log_error
 
 logger = logging.getLogger(__name__)
 from parsers.adapters import batches
+from parsers.telegram_auth import SESSION_LOSS_ERRORS
 from parsers.storage import store_batch, stage_batch, staged_batch, discard_staged
 
 
@@ -43,7 +44,11 @@ async def run_source(source, mode, inference, job_id=None):
         posts = 0
         with connect() as staging:
             staging.autocommit = True
+            confirm_session = job_id is not None and source['kind']=='telegram'
             async for batch in batches(source,mode):
+                if confirm_session:
+                    collection.heartbeat('connected')
+                    confirm_session = False
                 page_ready = time.monotonic()
                 posts += stage_batch(staging,source,run_id,batch,job_id)
                 stage_seconds += time.monotonic() - page_ready
@@ -84,6 +89,10 @@ async def run_source(source, mode, inference, job_id=None):
             'SessionBusyError':'Аккаунт Telegram сейчас занят другим действием. Попробуйте позже.',
         }
         error = str(exc) if isinstance(exc,ValueError) and str(exc) in safe_errors else explanations.get(type(exc).__name__,type(exc).__name__)
+        if job_id is not None and source['kind']=='telegram' and (
+                type(exc).__name__ in SESSION_LOSS_ERRORS or error in
+                ('Не создана отдельная Telegram-сессия парсера','Telegram-сессия парсера не авторизована')):
+            collection.heartbeat('disconnected')
         log_error(logger,'Parser collection failed',exc)
         logging.error('Parser failed: %s',error)
         with connect() as con:
@@ -127,7 +136,11 @@ def worker():
             from parsers.telegram_auth_service import start_login_server
             login_server = start_login_server()
             collection.recover_interrupted()
+            collection.heartbeat('checking')
+            collection.set_worker_error(None)
             pulse.start()
+            next_probe = 0
+            previous_session = None
             needs_recovery = False
             while True:
                 # A lost lock connection must stop this executor instead of
@@ -137,14 +150,27 @@ def worker():
                 try:
                     if needs_recovery:
                         collection.recover_interrupted()
-                        needs_recovery = False
                     collection.enqueue_due()
                     job = collection.claim_job()
+                    if needs_recovery:
+                        collection.set_worker_error(None)
+                        needs_recovery = False
                     if not job:
+                        workflow = login_server.workflow
+                        try:
+                            session_identity = workflow.session_file.stat().st_ino
+                        except FileNotFoundError:
+                            session_identity = None
+                        if session_identity != previous_session or time.monotonic() >= next_probe:
+                            state = asyncio.run(workflow.probe_session())
+                            collection.heartbeat(state)
+                            previous_session = session_identity
+                            next_probe = time.monotonic() + (5 if state=='checking' else 60)
                         time.sleep(5)
                         continue
                     if job.get('skipped'):
                         continue
+                    next_probe = 0
                     try:
                         from parsers.inference import Inference
                         inference = Inference()
@@ -159,6 +185,10 @@ def worker():
                 except Exception as exc:
                     needs_recovery = True
                     log_error(logger,'Collection worker failed; retrying',exc)
+                    try:
+                        collection.set_worker_error(type(exc).__name__)
+                    except Exception as report_error:
+                        log_error(logger,'Could not report worker error',report_error)
                     time.sleep(5)
         finally:
             stop.set()

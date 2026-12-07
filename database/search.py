@@ -61,7 +61,7 @@ def normalize(value):
     return result
 
 
-def _query(con, result_set, filters, offset, page_size, *, exclude_user=None):
+def _query(con, result_set, filters, offset, page_size, *, exclude_user=None, skip_urls=()):
     for name, namespace in (('occupation_ids','occupation:'),('skill_ids','skill:')):
         ids = filters[name]
         if ids:
@@ -71,7 +71,8 @@ def _query(con, result_set, filters, offset, page_size, *, exclude_user=None):
     where = ["r.result_set_id=%s", "r.post_type='vacancy'",
              """(p.published_at IS NULL OR p.has_unknown OR NOT (SELECT retention_enabled FROM app_settings WHERE singleton=true)
                   OR p.published_at >= now() - ((SELECT retention_days FROM app_settings WHERE singleton=true) * interval '1 day'))"""]
-    args = [result_set,result_set]
+    where.append('NOT EXISTS (SELECT 1 FROM empty_vacancy_contents e WHERE e.content_id=c.id)')
+    args = [result_set,list(skip_urls),result_set]
     if exclude_user is not None:
         where.append('''NOT EXISTS (SELECT 1 FROM client_vacancies cv WHERE cv.telegram_id=%s AND cv.content_id=c.id AND cv.hidden)
           AND NOT EXISTS (SELECT 1 FROM selection_items si JOIN selections s ON s.id=si.selection_id
@@ -119,7 +120,8 @@ def _query(con, result_set, filters, offset, page_size, *, exclude_user=None):
     args.extend([page_size+1,offset])
     sql = '''WITH p AS (SELECT rp.content_id,max(rp.published_at) AS published_at,bool_or(rp.published_at IS NULL) AS has_unknown,min(pub.url) AS source_url
       FROM result_publications rp JOIN publications pub ON pub.id=rp.publication_id
-      WHERE rp.result_set_id=%s GROUP BY rp.content_id)
+      WHERE rp.result_set_id=%s AND (pub.unavailable_at IS NULL OR pub.last_observed_at > pub.unavailable_at)
+        AND NOT (pub.url=ANY(%s::text[])) GROUP BY rp.content_id)
       SELECT c.id,c.text,r.salary_from,r.salary_to,r.currency,r.salary_period,r.work_format,p.published_at,p.source_url
       FROM document_results r JOIN contents c ON c.id=r.content_id JOIN p ON p.content_id=r.content_id WHERE ''' + ' AND '.join(where) + '''
       ORDER BY p.published_at DESC NULLS LAST,c.id DESC LIMIT %s OFFSET %s'''

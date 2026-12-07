@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import uuid
+from html import escape
 
 from aiogram import F, Router, BaseMiddleware
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
@@ -11,10 +12,16 @@ from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup, WebAppInf
 from database.client import ClientRepository, DOCUMENT_LABELS, REQUIRED
 from database.repository import Repository
 from database.search import normalize
+from database.vacancy_text import vacancy_text, vacancy_title
+from bot.post_availability import check_posts
 from bot.ui_messages import UIMessageManager
 from database.diagnostics import log_error
 
 logger = logging.getLogger(__name__)
+
+
+def selection_line(ordinal, text):
+    return f'{ordinal}. <b>{escape(vacancy_title(text))}</b>'
 
 
 def keyboard(rows):
@@ -212,9 +219,9 @@ def make_router(settings):
         item = await run(clients.item,user,identity,ordinal)
         if not item:
             raise ValueError('Вакансия недоступна.')
-        text = item['text'][:3000]
-        if len(item['text']) > 3000:
-            text += '…'
+        text = vacancy_text(item['text']) or 'Текст вакансии отсутствует.'
+        if len(text) > 3000:
+            text = text[:3000]+'…'
         rows = []
         if item['source_url'] and item['source_url'].startswith('https://'):
             rows.append([link('Оригинал',item['source_url'])])
@@ -237,7 +244,7 @@ def make_router(settings):
                 await wizard(message,user,0)
             return
         try:
-            selection = await run(clients.prepare_selection,user,message.message_id)
+            selection = await run(clients.prepare_selection,user,message.message_id,check_posts)
         except PermissionError as exc:
             log_error(logger,'Selection access rejected',exc,level=logging.WARNING)
             await access(message,user)
@@ -252,8 +259,7 @@ def make_router(settings):
         label = f"Пробная подборка {selection['number']} из 3.\n" if selection['trial'] else ''
         lines = []
         for index,item in enumerate(selection['items'],1):
-            first = next((line.strip() for line in item['text'].splitlines() if line.strip()),'Вакансия')
-            lines.append(f'{index}. {first[:110]}')
+            lines.append(selection_line(index,item['text']))
         text = label + f"Нашлось {len(lines)} предложений:\n\n" + '\n'.join(lines)
         if selection['trial'] and selection['number'] == 2:
             text += '\n\nОсталась одна бесплатная подборка.'
@@ -264,7 +270,7 @@ def make_router(settings):
         rows.append([button('Найти ещё','search')])
         rows.append([button('Мой доступ','access'),button('Главное меню','home')])
         try:
-            sent = await ui.delivery(message,text,reply_markup=keyboard(rows),parse_mode=None)
+            sent = await ui.delivery(message,text,reply_markup=keyboard(rows),parse_mode='HTML')
         except (TelegramBadRequest,TelegramForbiddenError):
             await run(clients.finish_selection,user,selection['id'],'failed')
             raise
@@ -459,7 +465,7 @@ def make_router(settings):
             elif data == 'saved' or data.startswith('saved:'):
                 page = int(data.split(':')[1]) if ':' in data else 0
                 items = await run(clients.saved,user,page)
-                rows = [[button(next((line.strip() for line in item['text'].splitlines() if line.strip()),'Вакансия')[:60],f"card:{item['selection_id'].hex}:{item['ordinal']}")] for item in items[:10]]
+                rows = [[button(vacancy_title(item['text'],60),f"card:{item['selection_id'].hex}:{item['ordinal']}")] for item in items[:10]]
                 navigation = []
                 if page > 0: navigation.append(button('← Назад',f'saved:{page-1}'))
                 if len(items) > 10: navigation.append(button('Далее →',f'saved:{page+1}'))
@@ -474,11 +480,11 @@ def make_router(settings):
                 items = await run(clients.selection,user,key)
                 if not items:
                     raise ValueError('Подборка недоступна.')
-                lines = [f"{item['ordinal']}. {next((line.strip() for line in item['text'].splitlines() if line.strip()),'Вакансия')[:110]}" for item in items]
+                lines = [selection_line(item['ordinal'],item['text']) for item in items]
                 choices = [button(str(item['ordinal']),f"card:{key.hex}:{item['ordinal']}") for item in items]
                 rows = [choices[i:i+5] for i in range(0,len(choices),5)]
                 rows.append([button('Главное меню','home')])
-                await ui.delivery(message,'Ваша подборка:\n\n'+'\n'.join(lines),reply_markup=keyboard(rows))
+                await ui.delivery(message,'Ваша подборка:\n\n'+'\n'.join(lines),reply_markup=keyboard(rows),parse_mode='HTML')
             elif data.startswith('reason:'):
                 _,key,ordinal = data.split(':')
                 await ui.menu(message,'Почему вакансия не подошла?',reply_markup=keyboard([[button('Специализация',f'hide:{key}:{ordinal}:specialty'),button('Оплата',f'hide:{key}:{ordinal}:salary')],[button('Опыт',f'hide:{key}:{ordinal}:experience'),button('Формат',f'hide:{key}:{ordinal}:format')],[button('Другое',f'hide:{key}:{ordinal}:other')],[button('Назад',f'card:{key}:{ordinal}')]]))

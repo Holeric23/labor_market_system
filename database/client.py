@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 from database.connection import connect
 from database.repository import _owner, _positive_id
 from database.search import normalize, _query
+from database.vacancy_text import visible_title
 
 REQUIRED = ('terms', 'consent', 'privacy')
 DOCUMENT_LABELS = {'terms': 'Условия использования', 'privacy': 'Политика обработки ПД',
@@ -242,7 +243,33 @@ class ClientRepository:
             paid = con.execute('SELECT %s::timestamptz > now() AS paid', (client['access_until'],)).fetchone()['paid'] or False
             return {'used':used, 'remaining':max(0,3-used), 'paid':paid, 'staff':bool(client['staff_role']), 'until':client['access_until']}
 
-    def prepare_selection(self, user, request_message_id=None):
+    def prepare_selection(self, user, request_message_id=None, check_posts=None):
+        verified,skip_urls = set(),set()
+        while True:
+            result = self._selection_pass(user,request_message_id,verified if check_posts else None,skip_urls)
+            if not result or 'check' not in result:
+                if not result and skip_urls:
+                    raise ValueError('Не удалось проверить доступность постов. Попробуйте позже.')
+                return result
+            urls = result['check']
+            if not urls:
+                continue
+            statuses = check_posts(urls)
+            missing = []
+            for url in urls:
+                if statuses.get(url)=='available':
+                    verified.add(url)
+                elif statuses.get(url)=='missing':
+                    missing.append(url)
+                else:
+                    skip_urls.add(url)
+            if missing:
+                with connect() as con:
+                    con.execute('UPDATE publications SET unavailable_at=now() WHERE url=ANY(%s)',(missing,))
+            if len(skip_urls)>=20 and not verified:
+                raise ValueError('Не удалось проверить доступность постов. Попробуйте позже.')
+
+    def _selection_pass(self,user,request_message_id,verified,skip_urls):
         with connect() as con:
             con.execute('SELECT telegram_id FROM clients WHERE telegram_id=%s FOR UPDATE', (user,)).fetchone()
             client = _ready(con,user)
@@ -270,13 +297,21 @@ class ClientRepository:
             if not active:
                 return None
             limit = con.execute('SELECT selection_limit FROM app_settings WHERE singleton=true').fetchone()['selection_limit']
-            rows, _ = _query(con,active['result_set_id'],filters,0,limit,exclude_user=user)
+            rows, _ = _query(con,active['result_set_id'],filters,0,limit,exclude_user=user,skip_urls=skip_urls)
+            empty = [row['id'] for row in rows if not visible_title(row['text'])]
+            if empty:
+                con.execute('INSERT INTO empty_vacancy_contents SELECT unnest(%s::bigint[]) ON CONFLICT DO NOTHING',(empty,))
+                return {'check':[]}
             if not rows:
                 return None
+            if verified is not None:
+                unchecked = {row['source_url'] for row in rows} - verified
+                if unchecked:
+                    return {'check':unchecked}
             identity = uuid.uuid4()
             con.execute("INSERT INTO selections(id,telegram_id,result_set_id,filter_json,trial,status,request_message_id) VALUES (%s,%s,%s,%s,%s,'pending',%s)", (identity,user,active['result_set_id'],Jsonb(filters),trial,request_message_id))
             for ordinal, row in enumerate(rows,1):
-                con.execute('INSERT INTO selection_items(selection_id,ordinal,result_set_id,content_id) VALUES (%s,%s,%s,%s)', (identity,ordinal,active['result_set_id'],row['id']))
+                con.execute('INSERT INTO selection_items(selection_id,ordinal,result_set_id,content_id,source_url) VALUES (%s,%s,%s,%s,%s)', (identity,ordinal,active['result_set_id'],row['id'],row['source_url']))
             return {'id':identity,'items':rows,'trial':trial,'number':used+1 if trial else None}
 
     def finish_selection(self, user, identity, status, message_id=None):
@@ -295,8 +330,8 @@ class ClientRepository:
             _ready(con,user)
             return con.execute('''SELECT c.id,c.text,r.salary_from,r.salary_to,r.currency,r.salary_period,
               r.work_format,cv.saved,cv.hidden,cv.applied,si.ordinal,s.id AS selection_id,
-              (SELECT min(p.url) FROM result_publications rp JOIN publications p ON p.id=rp.publication_id
-               WHERE rp.result_set_id=si.result_set_id AND rp.content_id=si.content_id) AS source_url
+              COALESCE(si.source_url,(SELECT min(p.url) FROM result_publications rp JOIN publications p ON p.id=rp.publication_id
+               WHERE rp.result_set_id=si.result_set_id AND rp.content_id=si.content_id)) AS source_url
               FROM selections s JOIN selection_items si ON si.selection_id=s.id
               JOIN contents c ON c.id=si.content_id JOIN document_results r ON r.result_set_id=si.result_set_id AND r.content_id=si.content_id
               LEFT JOIN client_vacancies cv ON cv.telegram_id=s.telegram_id AND cv.content_id=c.id
