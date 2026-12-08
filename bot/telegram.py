@@ -7,9 +7,9 @@ from html import escape
 from aiogram import F, Router, BaseMiddleware
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
-from aiogram.types import (ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo,
+from aiogram.types import (ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, WebAppInfo,
                            InlineQueryResultArticle, InputTextMessageContent, Message, CallbackQuery, InlineQuery)
-from database.client import ClientRepository, DOCUMENT_LABELS, REQUIRED
+from database.client import ClientRepository, DOCUMENT_LABELS, REQUIRED, SourceCheckUnavailable
 from database.repository import Repository
 from database.search import normalize
 from database.vacancy_text import vacancy_text, vacancy_title
@@ -47,17 +47,23 @@ def home_keyboard(has_filter=False):
 UNAVAILABLE = 'Извините, бот сейчас недоступен. Пожалуйста, попробуйте позже.'
 WELCOME = 'Привет, это ПРОЩЕ. Помогу найти вакансии по твоему направлению. Первые три подборки бесплатные.'
 SPECIALTY_PROMPT = 'Напишите название специальности, по которой хотите найти вакансии.'
+SPECIALTY_HINT = 'Выберите общую специальность. Инструменты и специализацию можно уточнить в разделе «Навыки».'
 DOCUMENT_NUMBERS = {'terms':1, 'consent':2}
 FORMATS = {'remote':'Удалённо','onsite':'Офис','hybrid':'Гибрид'}
 CURRENCIES = {'RUB':'₽','USD':'$','EUR':'€'}
 PERIODS = {'month':'мес.','hour':'ч','year':'год'}
+RELAX_LABELS = {'salary':'Показывать вакансии без указанной зарплаты','format':'Искать в любом формате'}
+
+
+def amount_label(amount):
+    return format(amount, ',').replace(',', '\u202f').removesuffix('.0')
 
 
 def salary_label(filters):
     amount = filters['salary_min']
     if amount is None:
         return 'без минимума по зарплате'
-    amount_text = format(amount, ',').replace(',', '\u202f').removesuffix('.0')
+    amount_text = amount_label(amount)
     currency = CURRENCIES.get(filters['currency'],filters['currency'])
     period = PERIODS.get(filters['salary_period'],filters['salary_period'])
     label = f'от {amount_text} {currency}/{period}'
@@ -158,7 +164,24 @@ def make_router(settings):
                 state = await run(clients.current_filter,user)
             except (PermissionError,ValueError):
                 state = None
-        await ui.menu(message,'Что хотите сделать?',reply_markup=home_keyboard(bool(state and state['active_filter_id'])))
+        has_filter = bool(state and state['active_filter_id'])
+        text = await filter_summary(state['draft_filter']) if has_filter else 'Что хотите сделать?'
+        await ui.menu(message,text,reply_markup=home_keyboard(has_filter))
+
+    async def filter_summary(value):
+        filters = normalize(value)
+        classes = await run(clients.class_names,filters['occupation_ids']+filters['skill_ids'])
+        names = {item['id']:item['name'] for item in classes}
+        details = [', '.join(names[i] for i in filters['occupation_ids'] if i in names) or 'Любая специальность']
+        if filters['work_format']:
+            details.append(FORMATS.get(filters['work_format'],filters['work_format']).casefold())
+        if filters['salary_min'] is not None:
+            details.append(salary_label(filters))
+        if filters['skill_ids']:
+            details.extend(names[i] for i in filters['skill_ids'][:3] if i in names)
+            if len(filters['skill_ids']) > 3:
+                details.append(f"ещё {len(filters['skill_ids'])-3}")
+        return 'Ищем: ' + ' · '.join(details)
 
     async def edit_retained(message, text, rows):
         try:
@@ -223,6 +246,7 @@ def make_router(settings):
 
     async def specialty_prompt(message, *, retry=False):
         text = SPECIALTY_PROMPT + (' Совпадений нет. Попробуйте другое название.' if retry else '')
+        text += '\n\n'+SPECIALTY_HINT
         await ui.menu(message,text,reply_markup=ForceReply(input_field_placeholder='Например, графический дизайнер'))
 
     async def begin(message, user):
@@ -256,6 +280,9 @@ def make_router(settings):
                 [button('Зарплата','salary:settings'),button('Навыки','edit:skill')],
                 [button('Название фильтра','edit:name')],
                 [button('История фильтров','filter:history')],[button('Главное меню','home')]]
+        broader = await run(clients.broader_specialty,f['occupation_ids'])
+        if broader:
+            rows.insert(2,[button('Расширить до «'+broader[1]+'»','filter:broaden')])
         await ui.menu(message,text,reply_markup=keyboard(rows))
 
     async def filter_history(message, user):
@@ -278,6 +305,8 @@ def make_router(settings):
             description = 'Доступ открыт для команды.'
         else:
             description = f"Осталось бесплатных подборок: {value['remaining']} из 3."
+        if not value['staff']:
+            description += '\nПосле окончания доступа фильтры и сохранённые вакансии останутся доступны.'
         description += '\n\n' + (config['pricing_text'] or 'Стоимость доступа уточняйте у менеджера.')
         rows = []
         state = await run(clients.state,user)
@@ -285,6 +314,9 @@ def make_router(settings):
             rows.append([button('Активировать доступ','activate')])
         if config['manager_url']:
             rows.append([link('Связаться с менеджером',config['manager_url'])])
+        offer = next((doc for doc in await run(clients.documents,user) if doc['kind'] == 'offer'),None)
+        if offer:
+            rows.append([link('Открыть оферту',offer['url'])])
         rows.extend([[button('Документы','documents')],[button('Главное меню','home')]])
         await ui.menu(message,description,reply_markup=keyboard(rows))
 
@@ -292,9 +324,31 @@ def make_router(settings):
         item = await run(clients.item,user,identity,ordinal)
         if not item:
             raise ValueError('Вакансия недоступна.')
-        text = vacancy_text(item['text']) or 'Текст вакансии отсутствует.'
-        if len(text) > 3000:
-            text = text[:3000]+'…'
+        body = vacancy_text(item['text']) or 'Текст вакансии отсутствует.'
+        if len(body) > 3000:
+            body = body[:3000]+'…'
+        header = [vacancy_title(item['text'])]
+        if item['work_format']:
+            header.append(FORMATS.get(item['work_format'],item['work_format']))
+        low, high = item['salary_from'],item['salary_to']
+        if low is not None or high is not None:
+            if low is not None and high is not None and low != high:
+                pay = amount_label(low)+'–'+amount_label(high)
+            elif low is not None:
+                pay = ('от ' if high is None else '')+amount_label(low)
+            else:
+                pay = 'до '+amount_label(high)
+            currency = CURRENCIES.get(item['currency'],item['currency'] or '')
+            period = PERIODS.get(item['salary_period'],item['salary_period'])
+            header.append(f"Оплата: {pay} {currency}{'/'+period if period else ''}".rstrip())
+        else:
+            header.append('Оплата не указана')
+        source = [item['source_name']] if item['source_name'] else []
+        if item['published_at']:
+            source.append(item['published_at'].strftime('%d.%m.%Y'))
+        if source:
+            header.append(' · '.join(source))
+        text = '\n'.join(header)+'\n\n'+body
         rows = []
         if item['source_url'] and item['source_url'].startswith('https://'):
             rows.append([link('Оригинал',item['source_url'])])
@@ -332,9 +386,21 @@ def make_router(settings):
             log_error(logger,'Selection access rejected',exc,level=logging.WARNING)
             await access(message,user)
             return
+        except SourceCheckUnavailable as exc:
+            await ui.menu(message,str(exc),reply_markup=keyboard([
+                [button('Попробовать снова','search')],[button('Главное меню','home')]]))
+            return
         if not selection:
-            await ui.menu(message,'Новых предложений по этим условиям пока нет. Бесплатная попытка сохранилась.',
-                                 reply_markup=keyboard([[button('Настроить поиск','filter:edit')],[button('Главное меню','home')]]))
+            current = await run(clients.current_filter,user)
+            filters = normalize(current['draft_filter'])
+            summary = await filter_summary(filters)
+            option = await run(clients.suggest_relaxation,user,filters,check_posts)
+            rows = [[button('Настроить поиск','filter:edit')],[button('Главное меню','home')]]
+            if option:
+                rows.insert(0,[button(RELAX_LABELS[option],f'search:relax:{option}')])
+            status = await run(clients.status,user)
+            trial_notice = '' if status['paid'] or status['staff'] else ' Бесплатная попытка сохранилась.'
+            await ui.menu(message,summary+'\n\nНовых предложений по этим условиям пока нет.'+trial_notice,reply_markup=keyboard(rows))
             return
         if 'existing_id' in selection:
             await ui.menu(message,'Эта подборка уже выдана.',reply_markup=keyboard([[button('Открыть подборку',f"selection:{selection['existing_id'].hex}")],[button('Главное меню','home')]]))
@@ -358,7 +424,13 @@ def make_router(settings):
         rows.append([button('Мой доступ','access'),button('Главное меню','home')])
         try:
             sent = await ui.delivery(message,text,reply_markup=keyboard(rows),parse_mode='HTML')
-        except (TelegramBadRequest,TelegramForbiddenError):
+        except TelegramBadRequest as exc:
+            await run(clients.finish_selection,user,selection['id'],'failed')
+            log_error(logger,'Telegram rejected selection delivery',exc,level=logging.WARNING)
+            await ui.menu(message,'Не удалось отправить подборку. Попробуйте ещё раз.',reply_markup=keyboard([
+                [button('Попробовать снова','search')],[button('Главное меню','home')]]))
+            return
+        except TelegramForbiddenError:
             await run(clients.finish_selection,user,selection['id'],'failed')
             raise
         except Exception:
@@ -404,7 +476,8 @@ def make_router(settings):
         try:
             await run(clients.ready,user)
         except (ValueError,PermissionError):
-            await ui.menu(message,WELCOME,reply_markup=keyboard([
+            await ui.menu(message,WELCOME.replace('ПРОЩЕ','<a href="https://proshe.work/">ПРОЩЕ</a>'),
+                          parse_mode='HTML',link_preview_options=LinkPreviewOptions(is_disabled=True),reply_markup=keyboard([
                 [button('Начать','begin')],[button('Как это работает','how')],[button('Документы и помощь','documents')]]))
         else:
             state = await run(clients.current_filter,user)
@@ -507,6 +580,9 @@ def make_router(settings):
                 await filter_menu(message,user)
             elif data == 'filter:history':
                 await filter_history(message,user)
+            elif data == 'filter:broaden':
+                await run(clients.broaden_specialty,user)
+                await filter_menu(message,user)
             elif data in ('filter:new','edit:occupation','clear:occupation'):
                 await specialty_prompt(message)
             elif data in ('filter:edit','filter:save','filter:update') or data.startswith('wizard:'):
@@ -566,6 +642,14 @@ def make_router(settings):
                 rows = [[button('Назад','filter:edit')]]
                 if kind != 'name':
                     rows[0].insert(0,button('Не важно','clear:'+kind))
+                if kind == 'skill':
+                    filters = normalize(state['draft_filter'])
+                    suggestions = await run(repository.find_classes,'skill','',filters['occupation_ids'])
+                    choices = [[button(row['name'][:65],f"choose:skill:{row['id']}")] for row in suggestions
+                               if row['id'] not in filters['skill_ids']]
+                    if choices:
+                        prompt += '\nДля этой специальности часто указывают следующие навыки.'
+                        rows = choices[:5]+rows
                 await ui.menu(message,prompt,reply_markup=keyboard(rows))
             elif data.startswith('clear:'):
                 kind = data.split(':')[1]; state = await run(clients.state,user); draft = normalize(state['draft_filter'])
@@ -583,10 +667,25 @@ def make_router(settings):
                 else:
                     chosen = await run(clients.class_by_id,kind,identity)
                     state = await run(clients.state,user); draft = normalize(state['draft_filter'])
-                    draft['skill_ids'] = sorted(set(draft['skill_ids']+[chosen['id']]))
+                    existing = await run(clients.class_names,draft['skill_ids'])
+                    draft['skill_ids'] = [item['id'] for item in existing if item['class_key'] != chosen['class_key']]
+                    draft['skill_ids'].append(chosen['id'])
                     await run(clients.draft,user,draft)
                 await filter_menu(message,user)
             elif data == 'search':
+                await search(message,user)
+            elif data.startswith('search:relax:'):
+                option = data.rsplit(':',1)[1]
+                state = await run(clients.current_filter,user)
+                filters = normalize(state['draft_filter'])
+                if option == 'salary':
+                    filters['unknown']['salary'] = 'include'
+                elif option == 'format':
+                    filters['work_format'] = None
+                    filters['unknown'].pop('work_format',None)
+                else:
+                    raise ValueError('Неизвестная настройка поиска.')
+                await run(clients.draft,user,filters)
                 await search(message,user)
             elif data == 'access':
                 await access(message,user)
@@ -650,7 +749,7 @@ def make_router(settings):
             draft = normalize(state['draft_filter'])
             if kind in ('occupation','skill'):
                 if not value or len(value)>160: raise ValueError('Введите название длиной до 160 символов.')
-                rows = await run(repository.find_classes,kind,value)
+                rows = await run(repository.find_classes,kind,value,draft['occupation_ids'])
                 if not rows and kind == 'occupation':
                     await specialty_prompt(message,retry=True)
                     return
@@ -658,7 +757,10 @@ def make_router(settings):
                 if kind == 'occupation':
                     choices.append([button('Другая специальность','edit:occupation')])
                 choices.append([button('Назад','filter:edit' if state['active_filter_id'] else 'home')])
-                await ui.menu(message,'Выберите подходящий вариант:' if rows else 'Совпадений нет. Попробуйте другое название.',reply_markup=keyboard(choices))
+                prompt = ('Выберите подходящий вариант.' if rows else 'Совпадений нет. Попробуйте другое название.')
+                if rows and kind == 'occupation':
+                    prompt += '\n\n'+SPECIALTY_HINT
+                await ui.menu(message,prompt,reply_markup=keyboard(choices))
             elif kind == 'salary':
                 number = int(value.replace(' ',''))
                 if not 0 <= number <= 1000000000: raise ValueError('Введите сумму от 0 до 1 000 000 000.')

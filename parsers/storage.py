@@ -96,11 +96,25 @@ def _insert_result(con, result_set, content_id, result, inference):
             entry = skill_entries[key]
             class_id = _class(con,'skill:'+result['skill_lexicon_sha256'],key,entry['name'],result['skill_lexicon_version'])
             con.execute('INSERT INTO document_classes(result_set_id,content_id,class_id,role) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING', (result_set,content_id,class_id,role))
+    _insert_occupations(con,result_set,content_id,result,inference)
+
+
+def _insert_occupations(con, result_set, content_id, result, inference):
     entries = inference.pipeline.occupations.entries
     for key in result.get('occupation_ids',[]):
         entry = entries[key]
         class_id = _class(con,'occupation:'+result['occupation_lexicon_sha256'],key,entry['name'],result['occupation_lexicon_version'])
         con.execute("INSERT INTO document_classes(result_set_id,content_id,class_id,role) VALUES (%s,%s,%s,'none') ON CONFLICT DO NOTHING", (result_set,content_id,class_id))
+
+
+def _refresh_occupations(con, old, result_set, inference):
+    rows = con.execute('''SELECT r.content_id,r.post_type,c.text FROM document_results r
+        JOIN contents c ON c.id=r.content_id WHERE r.result_set_id=%s''', (old,))
+    for row in rows:
+        evidence = inference.occupations_only(row['text'],row['post_type'])
+        con.execute('UPDATE document_results SET evidence=evidence || %s WHERE result_set_id=%s AND content_id=%s',
+                    (Jsonb(evidence),result_set,row['content_id']))
+        _insert_occupations(con,result_set,row['content_id'],evidence,inference)
 
 
 def _complete_job(con, source, run_id, job_id, created):
@@ -132,25 +146,33 @@ def store_batch(source, run_id, batch, inference, job_id=None):
         current = con.execute('SELECT * FROM sources WHERE id=%s FOR UPDATE', (source['id'],)).fetchone()
         if not current or not current['enabled'] or current['deleted_at'] is not None or current['revision'] != source['revision']:
             raise ValueError('Настройки источника изменились во время запуска')
-        if not batch.publications:
+        active = con.execute('''SELECT r.* FROM active_result_set a JOIN result_sets r ON r.id=a.result_set_id WHERE a.singleton=true FOR UPDATE OF a''').fetchone()
+        refresh_occupations = bool(active and active['model_version'] != inference.version)
+        if not batch.publications and not (refresh_occupations and hasattr(inference,'base_manifest')):
             con.execute('UPDATE sources SET cursor=%s WHERE id=%s', (Jsonb(batch.cursor['source']),source['id']))
             _complete_job(con,source,run_id,job_id,0)
             return 0
+        if refresh_occupations:
+            previous = con.execute('SELECT manifest FROM model_versions WHERE id=%s', (active['model_version'],)).fetchone()['manifest']
+            base = getattr(inference,'base_manifest',None)
+            if base is None or previous.get('base',previous) != base:
+                raise ValueError('Смена модели требует отдельной полной обработки')
         existing_model = con.execute('SELECT manifest FROM model_versions WHERE id=%s', (inference.version,)).fetchone()
         if existing_model and existing_model['manifest'] != inference.manifest:
             raise ValueError('Для этого ID модели найден другой комплект артефактов')
         if not existing_model:
             con.execute('INSERT INTO model_versions(id,manifest) VALUES (%s,%s)', (inference.version,Jsonb(inference.manifest)))
-        active = con.execute('''SELECT r.* FROM active_result_set a JOIN result_sets r ON r.id=a.result_set_id WHERE a.singleton=true FOR UPDATE OF a''').fetchone()
-        if active and active['model_version'] != inference.version:
-            raise ValueError('Смена модели требует отдельной полной обработки')
         result_set = uuid.uuid4()
         con.execute("INSERT INTO result_sets(id,model_version,state,provenance) VALUES (%s,%s,'building',%s)", (result_set,inference.version,Jsonb({'parser_run':str(run_id)})))
         if active:
             old = active['id']
             con.execute('''INSERT INTO document_results SELECT %s,content_id,post_type,salary_from,salary_to,currency,salary_period,tax_mode,work_format,schedule,employment_type,evidence FROM document_results WHERE result_set_id=%s''', (result_set,old))
-            con.execute('''INSERT INTO document_classes SELECT %s,content_id,class_id,role,score FROM document_classes WHERE result_set_id=%s''', (result_set,old))
+            con.execute('''INSERT INTO document_classes SELECT %s,content_id,class_id,role,score
+                FROM document_classes WHERE result_set_id=%s AND (NOT %s OR role<>'none')''',
+                (result_set,old,refresh_occupations))
             con.execute('''INSERT INTO result_publications SELECT %s,publication_id,content_id,published_at FROM result_publications WHERE result_set_id=%s''', (result_set,old))
+            if refresh_occupations:
+                _refresh_occupations(con,old,result_set,inference)
         created = 0
         for processed, publication in enumerate(batch.publications):
             if job_id is not None and time.monotonic()-last_progress >= 10:

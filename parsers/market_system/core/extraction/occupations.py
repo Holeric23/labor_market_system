@@ -45,6 +45,46 @@ class OccupationExtractor:
             parent=entry.get('parent_id')
             if parent and parent not in self.entries:raise ValueError('Unknown parent occupation')
 
+    def add_specialties(self, specialties):
+        """Use explicit job-title forms; shared forms keep their existing interpretation."""
+        candidates = {}
+        for item in specialties.values():
+            roles = item['roles']
+            parent = next((role for role in roles if role in self.entries),None)
+            group = self.entries[parent]['group'] if parent else 'other'
+            for identity,name in roles.items():
+                is_new = identity not in self.entries
+                self.entries.setdefault(identity,{'id':identity,'name':name,'group':group})
+                if len(roles) == 1:
+                    aliases = item['forms']
+                elif is_new:
+                    aliases = item.get('role_forms',{}).get(identity,[])
+                else:
+                    continue
+                for alias in (name,*aliases):
+                    forms = [alias]
+                    if len(alias.split()) > 1:
+                        forms.append(re.sub(r'[а-яё]+',self._genitive,alias,flags=re.I))
+                    for form in forms:
+                        key = self.normalizer.phrase(form)
+                        if key:
+                            candidates.setdefault(key,set()).add(identity)
+        for key,identities in candidates.items():
+            if len(identities) == 1:
+                node = self.trie
+                for token in key.split():
+                    node = node.setdefault(token,{})
+                node.setdefault('$',next(iter(identities)))
+
+    def _genitive(self, match):
+        word = match.group()
+        parse = self.normalizer.morph.parse(word)[0]
+        if parse.tag.POS in ('NOUN','ADJF') and 'nomn' in parse.tag:
+            form = parse.inflect({'gent'})
+            if form:
+                return form.word
+        return word
+
     def _role(self,line,start,end,line_number,post_type,section):
         prefix=line[:start]
         # Analyze the governing sentence, not a fixed 100-character window.

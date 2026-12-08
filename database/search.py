@@ -3,6 +3,7 @@ import math
 from datetime import datetime
 from database.connection import connect
 from psycopg.types.json import Jsonb
+from database.catalog import SPECIALTIES
 
 FIELDS = {'post_type','occupation_ids','skill_ids','skills_mode','skill_roles',
           'published_from','published_until','work_format','schedule','employment_type',
@@ -62,12 +63,21 @@ def normalize(value):
 
 
 def _query(con, result_set, filters, offset, page_size, *, exclude_user=None, skip_urls=()):
+    search_keys = {}
     for name, namespace in (('occupation_ids','occupation:'),('skill_ids','skill:')):
         ids = filters[name]
         if ids:
-            rows = con.execute('SELECT id FROM classes WHERE id=ANY(%s) AND namespace LIKE %s', (ids,namespace+'%')).fetchall()
+            rows = con.execute('SELECT id,namespace,class_key FROM classes WHERE id=ANY(%s) AND namespace LIKE %s', (ids,namespace+'%')).fetchall()
             if {row['id'] for row in rows} != set(ids):
                 raise ValueError('Неизвестный идентификатор класса.')
+            keys = set()
+            for row in rows:
+                key = row['class_key']
+                if row['namespace'] == 'occupation:catalog' and key in SPECIALTIES:
+                    keys.update(SPECIALTIES[key]['roles'])
+                else:
+                    keys.add(key)
+            search_keys[name] = sorted(keys)
     where = ["r.result_set_id=%s", "r.post_type='vacancy'",
              """(p.published_at IS NULL OR p.has_unknown OR NOT (SELECT retention_enabled FROM app_settings WHERE singleton=true)
                   OR p.published_at >= now() - ((SELECT retention_days FROM app_settings WHERE singleton=true) * interval '1 day'))"""]
@@ -107,16 +117,17 @@ def _query(con, result_set, filters, offset, page_size, *, exclude_user=None, sk
             args.extend([filters['salary_min'],filters['currency'],filters['salary_period']])
     for name, roles, all_required in (('occupation_ids',['none'],False),
                                       ('skill_ids',filters['skill_roles'],filters['skills_mode']=='ALL')):
-        ids = filters[name]
-        if not ids:
+        keys = search_keys.get(name)
+        if not keys:
             continue
         role_clause = " AND d.role IN ('required','preferred')" if name == 'skill_ids' else ''
-        having = ' HAVING count(DISTINCT d.class_id)=%s' if all_required else ''
-        where.append('''r.content_id IN (SELECT d.content_id FROM document_classes d
-          WHERE d.result_set_id=r.result_set_id AND d.class_id=ANY(%s) AND d.role=ANY(%s)'''+role_clause+' GROUP BY d.content_id'+having+')')
-        args.extend([ids,roles])
+        having = ' HAVING count(DISTINCT dc.class_key)=%s' if all_required else ''
+        where.append('''r.content_id IN (SELECT d.content_id FROM document_classes d JOIN classes dc ON dc.id=d.class_id
+          WHERE d.result_set_id=r.result_set_id AND dc.namespace LIKE %s AND dc.class_key=ANY(%s)
+            AND d.role=ANY(%s)'''+role_clause+' GROUP BY d.content_id'+having+')')
+        args.extend(['occupation:%' if name == 'occupation_ids' else 'skill:%',keys,roles])
         if all_required:
-            args.append(len(ids))
+            args.append(len(keys))
     args.extend([page_size+1,offset])
     sql = '''WITH p AS (SELECT rp.content_id,max(rp.published_at) AS published_at,bool_or(rp.published_at IS NULL) AS has_unknown,min(pub.url) AS source_url
       FROM result_publications rp JOIN publications pub ON pub.id=rp.publication_id

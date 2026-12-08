@@ -7,6 +7,7 @@ from aiogram import Bot, Dispatcher
 import uvicorn
 from bot.config import Settings
 from bot.miniapp.app import create_app
+from bot.renewals import send_renewal_notices
 from bot.telegram import make_router
 from database.migrate import migrate
 from database.repository import Repository
@@ -33,7 +34,8 @@ async def main():
         dispatcher.include_router(make_router(settings))
         server_task = asyncio.create_task(server.serve())
         polling_task = asyncio.create_task(dispatcher.start_polling(bot,allowed_updates=['message','callback_query','inline_query'],handle_signals=False))
-        done, pending = await asyncio.wait((server_task,polling_task),return_when=asyncio.FIRST_COMPLETED)
+        renewals_task = asyncio.create_task(send_renewal_notices(bot))
+        done, pending = await asyncio.wait((server_task,polling_task,renewals_task),return_when=asyncio.FIRST_COMPLETED)
         server.should_exit = True
         for task in pending:
             task.cancel()

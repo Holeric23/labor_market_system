@@ -6,6 +6,7 @@ import uuid
 from urllib.parse import urlsplit
 
 from database.connection import connect
+from database import catalog
 
 
 def _positive_id(value):
@@ -388,8 +389,21 @@ class Repository:
               GROUP BY c.id,r.salary_from,r.salary_to,r.currency,r.salary_period,r.work_format
               ORDER BY max(rp.published_at) DESC NULLS LAST,c.id DESC LIMIT %s OFFSET %s''', (limit,offset)).fetchall()
 
-    def find_classes(self, kind, query):
+    def find_classes(self, kind, query, occupation_ids=()):
         if kind not in ('skill','occupation') or not isinstance(query,str) or len(query)>160:
             raise ValueError('Используйте /classes skill или /classes occupation.')
         with connect() as con:
-            return con.execute('SELECT id,name,namespace FROM classes WHERE namespace LIKE %s AND strpos(lower(name),lower(%s))>0 ORDER BY id LIMIT 30', (kind+':%',query)).fetchall()
+            specialty = None
+            if kind == 'skill' and len(occupation_ids) == 1:
+                row = con.execute('SELECT class_key FROM classes WHERE id=%s', (occupation_ids[0],)).fetchone()
+                if row:
+                    key = row['class_key']
+                    specialty = key if key in catalog.SPECIALTIES else catalog.ROLE_SPECIALTY.get(key)
+            choices = catalog.lookup(kind,query,specialty)
+            if choices or not query:
+                return catalog.materialize(con,kind,choices)
+            covered = catalog.ROLE_SPECIALTY if kind == 'occupation' else catalog.SKILLS
+            return con.execute('''SELECT DISTINCT ON (class_key) id,name,namespace FROM classes
+                WHERE namespace LIKE %s AND namespace<>%s AND NOT (class_key=ANY(%s))
+                  AND strpos(lower(name),lower(%s))>0 ORDER BY class_key,id DESC LIMIT 10''',
+                (kind+':%',kind+':catalog',list(covered),query)).fetchall()

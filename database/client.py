@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from psycopg.types.json import Jsonb
 from database.connection import connect
+from database import catalog
 from database.repository import _owner, _positive_id
 from database.search import normalize, _query
 from database.vacancy_text import visible_title
@@ -16,6 +17,10 @@ from database.vacancy_text import visible_title
 REQUIRED = ('terms', 'consent', 'privacy')
 DOCUMENT_LABELS = {'terms': 'Условия использования', 'privacy': 'Политика обработки ПД',
                    'consent': 'Согласие на обработку ПД', 'offer': 'Оферта'}
+
+
+class SourceCheckUnavailable(ValueError):
+    pass
 
 
 def _url(value):
@@ -185,13 +190,13 @@ class ClientRepository:
         if not ids:
             return []
         with connect() as con:
-            return con.execute('SELECT id,name,namespace FROM classes WHERE id=ANY(%s) ORDER BY name,id', (ids,)).fetchall()
+            return con.execute('SELECT id,name,namespace,class_key FROM classes WHERE id=ANY(%s) ORDER BY name,id', (ids,)).fetchall()
 
     def class_by_id(self, kind, identity):
         if kind not in ('skill','occupation') or type(identity) is not int or identity <= 0:
             raise ValueError('Некорректный выбор.')
         with connect() as con:
-            row = con.execute('SELECT id,name FROM classes WHERE id=%s AND namespace LIKE %s', (identity,kind+':%')).fetchone()
+            row = con.execute('SELECT id,name,class_key FROM classes WHERE id=%s AND namespace LIKE %s', (identity,kind+':%')).fetchone()
             if not row:
                 raise ValueError('Значение больше недоступно.')
             return row
@@ -242,6 +247,30 @@ class ClientRepository:
             con.execute('UPDATE saved_filters SET name=%s WHERE id=%s AND telegram_id=%s AND deleted_at IS NULL',
                         (name,state['active_filter_id'],user))
             con.execute('UPDATE client_interface_state SET draft_name=%s,awaiting=NULL WHERE telegram_id=%s', (name,user))
+
+    def broader_specialty(self, ids):
+        if len(ids) != 1:
+            return None
+        with connect() as con:
+            row = con.execute('''SELECT class_key FROM classes WHERE id=%s AND namespace LIKE 'occupation:%%'
+                AND namespace<>'occupation:catalog' ''', (ids[0],)).fetchone()
+        key = catalog.ROLE_SPECIALTY.get(row['class_key']) if row else None
+        if key and len(catalog.SPECIALTIES[key]['roles']) > 1:
+            return key,catalog.SPECIALTIES[key]['name']
+        return None
+
+    def broaden_specialty(self, user):
+        state = self.current_filter(user)
+        filters = normalize(state['draft_filter'])
+        broader = self.broader_specialty(filters['occupation_ids'])
+        if broader:
+            names = self.class_names(filters['occupation_ids'])
+            with connect() as con:
+                _ready(con,user)
+                choice, = catalog.materialize(con,'occupation',[broader])
+            filters['occupation_ids'] = [choice['id']]
+            default_name = choice['name'] if names and state['draft_name'] == names[0]['name'] else None
+            self.draft(user,filters,name=default_name)
 
     def select_filter(self, user, identity):
         identity = uuid.UUID(str(identity))
@@ -337,7 +366,7 @@ class ClientRepository:
             result = self._selection_pass(user,request_message_id,verified if check_posts else None,skip_urls)
             if not result or 'check' not in result:
                 if not result and skip_urls:
-                    raise ValueError('Не удалось проверить доступность постов. Попробуйте позже.')
+                    raise SourceCheckUnavailable('Не удалось проверить доступность постов. Попробуйте позже.')
                 return result
             urls = result['check']
             if not urls:
@@ -355,7 +384,29 @@ class ClientRepository:
                 with connect() as con:
                     con.execute('UPDATE publications SET unavailable_at=now() WHERE url=ANY(%s)',(missing,))
             if len(skip_urls)>=20 and not verified:
-                raise ValueError('Не удалось проверить доступность постов. Попробуйте позже.')
+                raise SourceCheckUnavailable('Не удалось проверить доступность постов. Попробуйте позже.')
+
+    def suggest_relaxation(self, user, filters, check_posts):
+        with connect() as con:
+            _ready(con,user)
+            active = con.execute('SELECT result_set_id FROM active_result_set WHERE singleton=true').fetchone()
+            if not active:
+                return None
+            options = []
+            if filters['salary_min'] is not None and filters['unknown'].get('salary','exclude') == 'exclude':
+                candidate = {**filters,'unknown':{**filters['unknown'],'salary':'only'}}
+                options.append(('salary',candidate))
+            if filters['work_format'] is not None and filters['unknown'].get('work_format','exclude') != 'only':
+                candidate = {**filters,'work_format':None,'unknown':{**filters['unknown']}}
+                candidate['unknown'].pop('work_format',None)
+                options.append(('format',candidate))
+            candidates = [(option,_query(con,active['result_set_id'],candidate,0,5,exclude_user=user)[0])
+                          for option,candidate in options]
+        for option, rows in candidates:
+            urls = [row['source_url'] for row in rows if visible_title(row['text'])]
+            if urls and 'available' in check_posts(urls).values():
+                return option
+        return None
 
     def _selection_pass(self,user,request_message_id,verified,skip_urls):
         with connect() as con:
@@ -415,11 +466,14 @@ class ClientRepository:
             _ready(con,user)
             return con.execute('''SELECT c.id,c.text,r.salary_from,r.salary_to,r.currency,r.salary_period,
               r.work_format,cv.saved,cv.hidden,cv.applied,si.ordinal,s.id AS selection_id,
-              COALESCE(si.source_url,(SELECT min(p.url) FROM result_publications rp JOIN publications p ON p.id=rp.publication_id
-               WHERE rp.result_set_id=si.result_set_id AND rp.content_id=si.content_id)) AS source_url
+              COALESCE(si.source_url,post.url) AS source_url,post.source_name,post.published_at
               FROM selections s JOIN selection_items si ON si.selection_id=s.id
               JOIN contents c ON c.id=si.content_id JOIN document_results r ON r.result_set_id=si.result_set_id AND r.content_id=si.content_id
               LEFT JOIN client_vacancies cv ON cv.telegram_id=s.telegram_id AND cv.content_id=c.id
+              LEFT JOIN LATERAL (SELECT p.url,src.name AS source_name,rp.published_at FROM result_publications rp
+                JOIN publications p ON p.id=rp.publication_id JOIN sources src ON src.id=p.source_id
+                WHERE rp.result_set_id=si.result_set_id AND rp.content_id=si.content_id
+                  AND (si.source_url IS NULL OR p.url=si.source_url) ORDER BY p.url LIMIT 1) post ON true
               WHERE s.id=%s AND s.telegram_id=%s AND s.status='delivered' AND si.ordinal=%s''', (identity,user,ordinal)).fetchone()
 
     def selection(self, user, identity):
