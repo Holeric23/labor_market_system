@@ -448,6 +448,9 @@ class ClientRepository:
             con.execute("INSERT INTO selections(id,telegram_id,result_set_id,filter_json,trial,status,request_message_id) VALUES (%s,%s,%s,%s,%s,'pending',%s)", (identity,user,active['result_set_id'],Jsonb(filters),trial,request_message_id))
             for ordinal, row in enumerate(rows,1):
                 con.execute('INSERT INTO selection_items(selection_id,ordinal,result_set_id,content_id,source_url) VALUES (%s,%s,%s,%s,%s)', (identity,ordinal,active['result_set_id'],row['id'],row['source_url']))
+                if row['member_id'] is not None:
+                    con.execute('INSERT INTO vacancy_selection_members(selection_id,member_id) VALUES (%s,%s)',
+                                (identity,row['member_id']))
             return {'id':identity,'items':rows,'trial':trial,'number':used+1 if trial else None}
 
     def finish_selection(self, user, identity, status, message_id=None):

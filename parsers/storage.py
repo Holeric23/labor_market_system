@@ -7,6 +7,7 @@ import uuid
 from datetime import timezone
 from psycopg.types.json import Jsonb
 from database.connection import connect
+from database.vacancy_duplicates import register_publication
 from database.vacancy_text import visible_title
 
 
@@ -22,26 +23,33 @@ def stage_batch(con, source, run_id, batch, job_id=None):
             raise ValueError('Настройки источника изменились во время запуска')
         # A URL can occur twice in a batch. Preserve the last observation.
         posts = {post.url:post for post in batch.publications}
-        urls, texts, dates = [], [], []
+        values = []
         for publication in posts.values():
             if not visible_title(publication.text or ''):
                 continue
             published_at = publication.published_at
             if published_at and (published_at.tzinfo is None or published_at.utcoffset() is None):
                 published_at = None
-            urls.append(publication.url)
-            texts.append(publication.text)
-            dates.append(published_at)
+            forwarded_at = getattr(publication,'forwarded_at',None)
+            if forwarded_at is not None and forwarded_at.utcoffset() is None:
+                forwarded_at = None
+            values.append((publication.url,publication.text,published_at,getattr(publication,'telegram_key',None),
+                           getattr(publication,'forwarded_from',None),forwarded_at))
         added = 0
-        if urls:
-            added = con.execute('''INSERT INTO collection_staged_publications(run_id,url,text,published_at)
-              SELECT %s,u,t,d FROM unnest(%s::text[],%s::text[],%s::timestamptz[]) AS page(u,t,d)
-              ON CONFLICT(run_id,url) DO NOTHING''', (run_id,urls,texts,dates)).rowcount
-            if added < len(urls):
-                con.execute('''UPDATE collection_staged_publications p SET text=t,published_at=d
-                  FROM unnest(%s::text[],%s::text[],%s::timestamptz[]) AS page(u,t,d)
-                  WHERE p.run_id=%s AND p.url=u AND (p.text,p.published_at) IS DISTINCT FROM (t,d)''',
-                  (urls,texts,dates,run_id))
+        if values:
+            columns = list(map(list,zip(*values)))
+            added = con.execute('''INSERT INTO collection_staged_publications
+              (run_id,url,text,published_at,telegram_key,forwarded_from,forwarded_at)
+              SELECT %s,u,t,d,k,o,od FROM unnest(%s::text[],%s::text[],%s::timestamptz[],%s::text[],%s::text[],%s::timestamptz[])
+              AS page(u,t,d,k,o,od) ON CONFLICT(run_id,url) DO NOTHING''', (run_id,*columns)).rowcount
+            if added < len(values):
+                con.execute('''UPDATE collection_staged_publications p
+                  SET text=t,published_at=d,telegram_key=k,forwarded_from=o,forwarded_at=od
+                  FROM unnest(%s::text[],%s::text[],%s::timestamptz[],%s::text[],%s::text[],%s::timestamptz[])
+                  AS page(u,t,d,k,o,od)
+                  WHERE p.run_id=%s AND p.url=u
+                    AND (p.text,p.published_at,p.telegram_key,p.forwarded_from,p.forwarded_at) IS DISTINCT FROM (t,d,k,o,od)''',
+                    (*columns,run_id))
         if job_id is not None:
             con.execute("""UPDATE collection_jobs SET phase='download',downloaded=downloaded+%s,
               progress_at=clock_timestamp() WHERE id=%s""", (added,job_id))
@@ -51,7 +59,8 @@ def stage_batch(con, source, run_id, batch, job_id=None):
 def staged_batch(run_id, cursor):
     from types import SimpleNamespace
     with connect() as con:
-        rows = con.execute('SELECT url,text,published_at FROM collection_staged_publications WHERE run_id=%s ORDER BY url', (run_id,)).fetchall()
+        rows = con.execute('''SELECT url,text,published_at,telegram_key,forwarded_from,forwarded_at
+            FROM collection_staged_publications WHERE run_id=%s ORDER BY url''', (run_id,)).fetchall()
     return SimpleNamespace(publications=[SimpleNamespace(**row) for row in rows],cursor=cursor)
 
 
@@ -117,6 +126,13 @@ def _refresh_occupations(con, old, result_set, inference):
         _insert_occupations(con,result_set,row['content_id'],evidence,inference)
 
 
+def _reclassify(con, old, result_set, inference):
+    rows = con.execute('''SELECT r.content_id,c.text FROM document_results r
+        JOIN contents c ON c.id=r.content_id WHERE r.result_set_id=%s''', (old,))
+    for row in rows:
+        _insert_result(con,result_set,row['content_id'],inference.analyze(row['text']),inference)
+
+
 def _complete_job(con, source, run_id, job_id, created):
     if job_id is None:
         return
@@ -147,16 +163,21 @@ def store_batch(source, run_id, batch, inference, job_id=None):
         if not current or not current['enabled'] or current['deleted_at'] is not None or current['revision'] != source['revision']:
             raise ValueError('Настройки источника изменились во время запуска')
         active = con.execute('''SELECT r.* FROM active_result_set a JOIN result_sets r ON r.id=a.result_set_id WHERE a.singleton=true FOR UPDATE OF a''').fetchone()
-        refresh_occupations = bool(active and active['model_version'] != inference.version)
-        if not batch.publications and not (refresh_occupations and hasattr(inference,'base_manifest')):
+        changed_model = bool(active and active['model_version'] != inference.version)
+        if not batch.publications and not (changed_model and hasattr(inference,'base_manifest')):
             con.execute('UPDATE sources SET cursor=%s WHERE id=%s', (Jsonb(batch.cursor['source']),source['id']))
             _complete_job(con,source,run_id,job_id,0)
             return 0
-        if refresh_occupations:
+        reclassify = False
+        if changed_model:
             previous = con.execute('SELECT manifest FROM model_versions WHERE id=%s', (active['model_version'],)).fetchone()['manifest']
+            previous_base = previous.get('base',previous)
             base = getattr(inference,'base_manifest',None)
-            if base is None or previous.get('base',previous) != base:
-                raise ValueError('Смена модели требует отдельной полной обработки')
+            if base is None or previous_base != base:
+                permits = getattr(inference,'permits_reclassification',None)
+                if permits is None or not permits(previous_base):
+                    raise ValueError('Смена модели требует отдельной полной обработки')
+                reclassify = True
         existing_model = con.execute('SELECT manifest FROM model_versions WHERE id=%s', (inference.version,)).fetchone()
         if existing_model and existing_model['manifest'] != inference.manifest:
             raise ValueError('Для этого ID модели найден другой комплект артефактов')
@@ -166,13 +187,16 @@ def store_batch(source, run_id, batch, inference, job_id=None):
         con.execute("INSERT INTO result_sets(id,model_version,state,provenance) VALUES (%s,%s,'building',%s)", (result_set,inference.version,Jsonb({'parser_run':str(run_id)})))
         if active:
             old = active['id']
-            con.execute('''INSERT INTO document_results SELECT %s,content_id,post_type,salary_from,salary_to,currency,salary_period,tax_mode,work_format,schedule,employment_type,evidence FROM document_results WHERE result_set_id=%s''', (result_set,old))
-            con.execute('''INSERT INTO document_classes SELECT %s,content_id,class_id,role,score
-                FROM document_classes WHERE result_set_id=%s AND (NOT %s OR role<>'none')''',
-                (result_set,old,refresh_occupations))
+            if reclassify:
+                _reclassify(con,old,result_set,inference)
+            else:
+                con.execute('''INSERT INTO document_results SELECT %s,content_id,post_type,salary_from,salary_to,currency,salary_period,tax_mode,work_format,schedule,employment_type,evidence FROM document_results WHERE result_set_id=%s''', (result_set,old))
+                con.execute('''INSERT INTO document_classes SELECT %s,content_id,class_id,role,score
+                    FROM document_classes WHERE result_set_id=%s AND (NOT %s OR role<>'none')''',
+                    (result_set,old,changed_model))
+                if changed_model:
+                    _refresh_occupations(con,old,result_set,inference)
             con.execute('''INSERT INTO result_publications SELECT %s,publication_id,content_id,published_at FROM result_publications WHERE result_set_id=%s''', (result_set,old))
-            if refresh_occupations:
-                _refresh_occupations(con,old,result_set,inference)
         created = 0
         for processed, publication in enumerate(batch.publications):
             if job_id is not None and time.monotonic()-last_progress >= 10:
@@ -207,6 +231,11 @@ def store_batch(source, run_id, batch, inference, job_id=None):
                 revision, changed = 1, True
             if changed:
                 con.execute('INSERT INTO publication_revisions(publication_id,revision,content_id,parser_run_id) VALUES (%s,%s,%s,%s)', (publication_id,revision,content_id,run_id))
+            register_publication(con,publication_id=publication_id,content_id=content_id,url=publication.url,
+                                 text=text,text_sha256=digest,published_at=published_at,
+                                 telegram_key=getattr(publication,'telegram_key',None),
+                                 forwarded_from=getattr(publication,'forwarded_from',None),
+                                 forwarded_at=getattr(publication,'forwarded_at',None))
             con.execute('''INSERT INTO result_publications(result_set_id,publication_id,content_id,published_at) VALUES (%s,%s,%s,%s)
               ON CONFLICT(result_set_id,publication_id) DO UPDATE SET content_id=excluded.content_id,published_at=excluded.published_at''',
                         (result_set,publication_id,content_id,published_at))

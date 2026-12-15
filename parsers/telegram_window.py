@@ -108,8 +108,19 @@ async def telegram_batches(client, source_name, channel_url, mode, cursor, param
         elif mode == 'new' and finished_window:
             state['high_water'] = max(state.get('high_water',0),progress['upper'])
             state.pop('new_progress',None)
-        publications = [RawPublication('telegram',source_name,m.text,url_builder(channel_url,m.id),m.date)
-                        for m in fresh if m.text and m.text.strip()]
+        publications = []
+        for message in fresh:
+            if not message.text or not message.text.strip():
+                continue
+            channel_id = getattr(entity,'id',None)
+            telegram_key = f'{channel_id}:{message.id}' if channel_id is not None else None
+            forwarded = getattr(message,'fwd_from',None)
+            origin_channel = getattr(getattr(forwarded,'from_id',None),'channel_id',None)
+            origin_id = getattr(forwarded,'channel_post',None)
+            origin = f'{origin_channel}:{origin_id}' if origin_channel and origin_id else None
+            publications.append(RawPublication(
+                'telegram',source_name,message.text,url_builder(channel_url,message.id),message.date,
+                telegram_key,origin,getattr(forwarded,'date',None) if origin else None))
         done = finished_window or cursor['seen'] >= parameters['max_items']
         yield Batch(publications,deepcopy(cursor),done)
         if done:

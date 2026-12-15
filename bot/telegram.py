@@ -324,10 +324,16 @@ def make_router(settings):
         item = await run(clients.item,user,identity,ordinal)
         if not item:
             raise ValueError('Вакансия недоступна.')
-        body = vacancy_text(item['text']) or 'Текст вакансии отсутствует.'
+        title = vacancy_title(item['text'])
+        body = vacancy_text(item['text'])
+        first_line, _, rest = body.partition('\n')
+        if first_line.strip() == title:
+            body = rest.lstrip('\n')
+        elif not body:
+            body = 'Текст вакансии отсутствует.'
         if len(body) > 3000:
             body = body[:3000]+'…'
-        header = [vacancy_title(item['text'])]
+        header = [title]
         if item['work_format']:
             header.append(FORMATS.get(item['work_format'],item['work_format']))
         low, high = item['salary_from'],item['salary_to']
@@ -348,7 +354,9 @@ def make_router(settings):
             source.append(item['published_at'].strftime('%d.%m.%Y'))
         if source:
             header.append(' · '.join(source))
-        text = '\n'.join(header)+'\n\n'+body
+        text = '\n'.join(header)
+        if body:
+            text += '\n\n'+body
         rows = []
         if item['source_url'] and item['source_url'].startswith('https://'):
             rows.append([link('Оригинал',item['source_url'])])

@@ -11,6 +11,9 @@ class RawPublication:
     text: str
     url: str
     published_at: datetime | None = None
+    telegram_key: str | None = None
+    forwarded_from: str | None = None
+    forwarded_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.source_type_name, str) or not self.source_type_name.strip():

@@ -1,0 +1,25 @@
+{% extends 'base.html' %}
+{% block title %}Дубли вакансий{% endblock %}
+{% block content %}
+<h1>Дубли вакансий</h1>
+<section class="panel">
+  <form method="get" action="/duplicates">
+    <label>URL публикации или номер группы
+      <input type="search" name="q" value="{{ query }}" maxlength="1000">
+    </label>
+    <button>Найти</button>
+  </form>
+</section>
+{% for group in groups %}
+<section class="panel">
+  <h2><a href="/duplicates/{{ group.group_id }}">Группа {{ group.group_id }}</a></h2>
+  <p>{{ group.original_url or 'Оригинал ожидается' }}</p>
+  <p>Дата вакансии — {{ group.vacancy_date }}. Публикаций — {{ group.members }}.</p>
+  {% if group.needs_review %}<p>Требуется проверка совпадения.</p>{% endif %}
+</section>
+{% else %}
+<p>Группы не найдены.</p>
+{% endfor %}
+{% if links.previous %}<p><a href="{{ links.previous }}">Предыдущая страница</a></p>{% endif %}
+{% if links.next %}<p><a href="{{ links.next }}">Следующая страница</a></p>{% endif %}
+{% endblock %}

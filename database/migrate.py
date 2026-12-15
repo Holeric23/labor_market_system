@@ -20,7 +20,13 @@ def migrate():
                 continue
             if version != 1 and not exists:
                 raise RuntimeError('Initial database schema is missing')
+            if version == 18:
+                # The collector and retention must not change posts during initial grouping.
+                con.execute('SELECT pg_advisory_xact_lock(%s)', (174925603,))
             con.execute(text)
+            if version == 18:
+                from database.vacancy_duplicates import backfill
+                backfill(con)
             con.execute('INSERT INTO schema_migrations(version,sha256) VALUES (%s,%s)', (version,checksum))
 
 

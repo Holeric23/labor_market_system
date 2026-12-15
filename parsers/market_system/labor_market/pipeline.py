@@ -1,5 +1,6 @@
 """Classification followed by existing skill and salary extractors."""
 from copy import deepcopy
+from dataclasses import asdict
 import hashlib
 
 import numpy as np
@@ -9,10 +10,11 @@ from market_system.core.extraction.skills import SkillExtractor, VERSION as SKIL
 from market_system.core.extraction.salary import extract_salary, EXTRACTOR_VERSION as SALARY_VERSION
 from market_system.core.extraction.occupations import OccupationExtractor, VERSION as OCCUPATION_VERSION
 from market_system.core.extraction.work_conditions import extract_work_conditions, VERSION as CONDITIONS_VERSION, FIELDS as CONDITION_FIELDS
-from .model import Ensemble, clean
+from .research_graph import ResearchGraph
 
 ROLES = ('required', 'preferred', 'possessed', 'task', 'learning', 'negated', 'not_required', 'mentioned')
-FIELDS = ('label', 'prob_vac', 'prob_res', 'classification_status', 'model_version',
+FIELDS = ('label', 'prob_vac', 'prob_res', 'classification_status', 'model_version', 'classification_numbers',
+          'classification_hashtags',
           'extraction_status', 'skills', 'skill_names', 'skill_mentions', 'skill_extractor_version',
           'skill_lexicon_version', 'skill_lexicon_sha256',
           *(role + '_skills' for role in ROLES), 'salary_status', 'salary_from', 'salary_to',
@@ -34,14 +36,12 @@ class LaborMarketPipeline:
         self.occupation_hash = hashlib.sha256(self.occupations.lexicon_path.read_bytes()).hexdigest()
 
     @classmethod
-    def load(cls, model_dir, *, skill_lexicon=None, occupation_lexicon=None):
-        classifier = Ensemble.load(model_dir)
-        return cls(classifier, skill_lexicon or classifier.skill_lexicon,
-                   occupation_lexicon or classifier.occupation_lexicon)
+    def load(cls, model_file=None, *, skill_lexicon=None, occupation_lexicon=None):
+        return cls(ResearchGraph(model_file),skill_lexicon,occupation_lexicon)
 
     def _blank(self, status):
         row = dict.fromkeys(FIELDS)
-        row.update(classification_status=status, extraction_status='skipped',
+        row.update(classification_status=status, classification_numbers=[], classification_hashtags=[], extraction_status='skipped',
                    model_version=self.classifier.version, salary_status='skipped',
                    skills=[], skill_names=[], skill_mentions=[], salary_mentions=[],
                    skill_extractor_version=SKILLS_VERSION, salary_extractor_version=SALARY_VERSION,
@@ -60,20 +60,18 @@ class LaborMarketPipeline:
 
     def _rows(self, values, batch_size):
         rows = [self._blank('invalid_text') for _ in values]
-        valid = [i for i, text in enumerate(values) if isinstance(text, str) and clean(text).strip()]
+        valid = [i for i, text in enumerate(values) if isinstance(text, str) and text.strip()]
         # Positional assignment preserves duplicated and MultiIndex row labels.
         for start in range(0, len(valid), batch_size):
             positions = valid[start:start + batch_size]
             texts = [values[i] for i in positions]
-            probs = self.classifier.probabilities(texts)
-            if any(np.asarray(probs[name]).shape != (len(texts),) for name in ('vacancy','resume')):
-                raise ValueError('Classifier returned invalid batch dimensions')
-            for j, i in enumerate(positions):
-                pv, pr = float(probs['vacancy'][j]), float(probs['resume'][j])
-                label = self.classifier.label(pv, pr)
+            for i,(category,pv,pr,entities) in zip(positions,self.classifier.classify(texts),strict=True):
+                label = category if category in ('vacancy','resume') else None
                 row = rows[i]
                 row.update(label=label, prob_vac=pv, prob_res=pr,
-                           classification_status='confident' if label else 'unlabeled')
+                           classification_status='confident' if label else category or 'unlabeled')
+                row['classification_numbers'] = [asdict(entity) for entity in entities if entity.kind == 'number']
+                row['classification_hashtags'] = [asdict(entity) for entity in entities if entity.kind == 'hashtag']
                 if label is None:
                     continue
                 skills = self.extractor.extract(values[i], label)

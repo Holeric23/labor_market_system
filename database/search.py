@@ -79,15 +79,22 @@ def _query(con, result_set, filters, offset, page_size, *, exclude_user=None, sk
                     keys.add(key)
             search_keys[name] = sorted(keys)
     where = ["r.result_set_id=%s", "r.post_type='vacancy'",
-             """(p.published_at IS NULL OR p.has_unknown OR NOT (SELECT retention_enabled FROM app_settings WHERE singleton=true)
-                  OR p.published_at >= now() - ((SELECT retention_days FROM app_settings WHERE singleton=true) * interval '1 day'))"""]
+             """(p.vacancy_date IS NULL OR NOT (SELECT retention_enabled FROM app_settings WHERE singleton=true)
+                  OR p.vacancy_date >= now() - ((SELECT retention_days FROM app_settings WHERE singleton=true) * interval '1 day'))"""]
     where.append('NOT EXISTS (SELECT 1 FROM empty_vacancy_contents e WHERE e.content_id=c.id)')
     args = [result_set,list(skip_urls),result_set]
     if exclude_user is not None:
-        where.append('''NOT EXISTS (SELECT 1 FROM client_vacancies cv WHERE cv.telegram_id=%s AND cv.content_id=c.id AND cv.hidden)
+        where.append('''NOT EXISTS (SELECT 1 FROM client_vacancies cv
+          WHERE cv.telegram_id=%s AND cv.hidden AND cv.content_id=c.id)
+          AND NOT EXISTS (SELECT 1 FROM vacancy_selection_members vs
+            JOIN vacancy_publication_members seen ON seen.id=vs.member_id
+            JOIN selections s ON s.id=vs.selection_id
+            WHERE s.telegram_id=%s AND s.status IN ('delivered','pending','uncertain') AND seen.group_id=p.group_id)
           AND NOT EXISTS (SELECT 1 FROM selection_items si JOIN selections s ON s.id=si.selection_id
-          WHERE s.telegram_id=%s AND s.status IN ('delivered','pending','uncertain') AND si.content_id=c.id)''')
-        args.extend([exclude_user,exclude_user])
+          WHERE s.telegram_id=%s AND s.status IN ('delivered','pending','uncertain')
+            AND si.content_id=c.id AND (p.member_id IS NULL OR NOT EXISTS (
+              SELECT 1 FROM vacancy_selection_members vs WHERE vs.selection_id=s.id)))''')
+        args.extend([exclude_user,exclude_user,exclude_user])
     for name,column in (('work_format','r.work_format'),('schedule','r.schedule'),
                         ('employment_type','r.employment_type'),('tax_mode','r.tax_mode'),
                         ('published_at_utc','p.published_at')):
@@ -129,13 +136,26 @@ def _query(con, result_set, filters, offset, page_size, *, exclude_user=None, sk
         if all_required:
             args.append(len(keys))
     args.extend([page_size+1,offset])
-    sql = '''WITH p AS (SELECT rp.content_id,max(rp.published_at) AS published_at,bool_or(rp.published_at IS NULL) AS has_unknown,min(pub.url) AS source_url
+    sql = '''WITH p AS (
+      SELECT rp.content_id,g.group_id,m.id AS member_id,pub.url AS source_url,
+        COALESCE(g.original_date,rp.published_at) AS published_at,
+        COALESCE(g.vacancy_date,rp.published_at) AS vacancy_date
       FROM result_publications rp JOIN publications pub ON pub.id=rp.publication_id
+      LEFT JOIN vacancy_publication_members m ON m.url=pub.url AND m.content_id=rp.content_id
+      LEFT JOIN vacancy_group_origins g ON g.group_id=m.group_id
       WHERE rp.result_set_id=%s AND (pub.unavailable_at IS NULL OR pub.last_observed_at > pub.unavailable_at)
-        AND NOT (pub.url=ANY(%s::text[])) GROUP BY rp.content_id)
-      SELECT c.id,c.text,r.salary_from,r.salary_to,r.currency,r.salary_period,r.work_format,p.published_at,p.source_url
-      FROM document_results r JOIN contents c ON c.id=r.content_id JOIN p ON p.content_id=r.content_id WHERE ''' + ' AND '.join(where) + '''
-      ORDER BY p.published_at DESC NULLS LAST,c.id DESC LIMIT %s OFFSET %s'''
+        AND NOT (pub.url=ANY(%s::text[]))
+        AND (m.id IS NULL OR (m.forwarded_from IS NULL AND
+          (m.url=g.original_url OR m.telegram_key=g.required_original)))
+      ), distinct_matches AS (
+      SELECT DISTINCT ON (p.group_id IS NULL,COALESCE(p.group_id,c.id))
+        c.id,c.text,r.salary_from,r.salary_to,r.currency,r.salary_period,r.work_format,
+        p.published_at,p.vacancy_date,p.source_url,p.member_id
+      FROM document_results r JOIN contents c ON c.id=r.content_id JOIN p ON p.content_id=r.content_id
+      WHERE ''' + ' AND '.join(where) + '''
+      ORDER BY p.group_id IS NULL,COALESCE(p.group_id,c.id),p.vacancy_date DESC NULLS LAST,p.source_url
+      )
+      SELECT * FROM distinct_matches ORDER BY vacancy_date DESC NULLS LAST,id DESC,source_url LIMIT %s OFFSET %s'''
     rows = con.execute(sql,args).fetchall()
     return rows[:page_size], len(rows)>page_size
 

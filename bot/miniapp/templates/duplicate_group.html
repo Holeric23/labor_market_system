@@ -1,0 +1,40 @@
+{% extends 'base.html' %}
+{% block title %}Группа публикаций {{ group.group_id }}{% endblock %}
+{% block content %}
+<p><a href="/duplicates">← Все группы</a></p>
+<h1>Группа {{ group.group_id }}</h1>
+<section class="panel">
+  <p>Дата вакансии — {{ group.vacancy_date }}{% if not group.original_date %} (дата первого обнаружения){% endif %}.</p>
+  {% if not group.original_found %}<p>Оригинал ещё не собран. Группа скрыта из выдачи.</p>
+  {% elif not group.original_available %}<p>Оригинал недоступен. Группа скрыта из выдачи.</p>{% endif %}
+  <form method="post" action="/duplicates/{{ group.group_id }}">
+    <input type="hidden" name="csrf" value="{{ session.csrf }}">
+    <input type="hidden" name="action" value="merge">
+    <label>Номер группы для объединения
+      <input type="number" name="target" min="1" required>
+    </label>
+    <button>Объединить группы</button>
+  </form>
+</section>
+{% set reasons = {'first':'Первая публикация','exact':'Точное совпадение текста','normalized':'Совпадение после нормализации','forward':'Пересылка Telegram','ambiguous':'Требуется проверка','manual_split':'Отделено вручную','manual_merge':'Объединено вручную'} %}
+{% for member in members %}
+<section class="panel">
+  <h2>{{ 'Оригинал' if member.original else 'Перепост' }}</h2>
+  {% if member.title %}<p><strong>{{ member.title }}</strong></p>{% endif %}
+  <p>{{ member.source_name or 'Источник из архива' }} · {{ member.published_at or 'Нет даты публикации' }} · {{ 'Доступен в текущей базе' if member.available else 'Недоступен в текущей базе' }}</p>
+  <p>{{ reasons.get(member.reason,member.reason) }}</p>
+  {% if member.url.startswith('https://') %}
+    <p><a href="{{ member.url }}" rel="noopener noreferrer">Открыть публикацию</a></p>
+  {% endif %}
+  {% if member.text %}<details><summary>Посмотреть текст</summary><pre class="original">{{ member.text }}</pre></details>{% endif %}
+  {% if members|length > 1 %}
+  <form method="post" action="/duplicates/{{ group.group_id }}">
+    <input type="hidden" name="csrf" value="{{ session.csrf }}">
+    <input type="hidden" name="action" value="split">
+    <input type="hidden" name="target" value="{{ member.id }}">
+    <button>Отделить публикацию</button>
+  </form>
+  {% endif %}
+</section>
+{% endfor %}
+{% endblock %}

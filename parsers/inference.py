@@ -2,6 +2,7 @@
 import hashlib
 import json
 from market_system.labor_market import LaborMarketPipeline
+from market_system.labor_market.research_graph import ResearchGraph
 from market_system.paths import PROJECT_ROOT
 from database.catalog import SPECIALTIES
 
@@ -9,14 +10,14 @@ from database.catalog import SPECIALTIES
 class Inference:
     def __init__(self):
         models = PROJECT_ROOT/'parsers/models'
-        model = models/'ensemble_20260924T064346Z_32b7a759'
         skills = models/'dictionaries/skill_lexicon.json'
         occupations = models/'dictionaries/occupation_lexicon.json'
-        self.metadata = json.loads((model/'metadata.json').read_text(encoding='utf-8'))
+        classifier = ResearchGraph()
+        self.pipeline = LaborMarketPipeline(classifier,skill_lexicon=skills,occupation_lexicon=occupations)
+        self.metadata = classifier.metadata
         self.manifest = {'model':self.metadata,
                          'skill_lexicon_sha256':hashlib.sha256(skills.read_bytes()).hexdigest(),
                          'occupation_lexicon_sha256':hashlib.sha256(occupations.read_bytes()).hexdigest()}
-        self.pipeline = LaborMarketPipeline.load(model,skill_lexicon=skills,occupation_lexicon=occupations)
         self.base_version = self.metadata['model_version']
         self.base_manifest = self.manifest.copy()
         self.pipeline.occupations.add_specialties(SPECIALTIES)
@@ -31,6 +32,10 @@ class Inference:
 
     def analyze(self, text):
         return self.pipeline.analyze(text)
+
+    def permits_reclassification(self, previous_base):
+        version = previous_base.get('model',{}).get('model_version','')
+        return version == 'ensemble_20260924T064346Z_32b7a759' or version.startswith('research-graph-')
 
     def occupations_only(self, text, post_type):
         evidence = {'occupation_lexicon_sha256':self.pipeline.occupation_hash,

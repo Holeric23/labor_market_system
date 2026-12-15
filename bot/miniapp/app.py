@@ -17,7 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from bot.miniapp import sessions, parser_auth
 from bot.miniapp.telegram_auth import TelegramAdminAuth
 from database.repository import Repository
-from database import collection
+from database import collection, vacancy_duplicates
 from database.diagnostics import log_error
 from database.client import ClientRepository, DOCUMENT_LABELS
 
@@ -289,6 +289,43 @@ def create_app(settings):
                       archived_sources=[s for s in repository.list_sources(session['telegram_id'],archived=True) if s['kind']=='telegram'],
                       **progress_context(request),retention=collection.retention_settings(session['telegram_id']),
                       schedule=collection.schedule_settings(session['telegram_id']))
+
+    @app.get('/duplicates')
+    def duplicates(request: Request, q: str='', page: int=1):
+        session = owner(request)
+        if not 1 <= page <= 10000 or len(q)>1000:
+            raise HTTPException(400,'Некорректный запрос.')
+        query = q.strip()
+        groups,more = vacancy_duplicates.groups(session['telegram_id'],query,page)
+        links = {
+            'previous': '/duplicates?'+urlencode({'q':query,'page':page-1}) if page>1 else None,
+            'next': '/duplicates?'+urlencode({'q':query,'page':page+1}) if more and page<10000 else None,
+        }
+        return render(request,'duplicates.html',groups=groups,query=query,links=links)
+
+    @app.get('/duplicates/{group_id}')
+    def duplicate_group(request: Request, group_id: int):
+        session = owner(request)
+        try:
+            detail = vacancy_duplicates.group_detail(session['telegram_id'],group_id)
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from None
+        if not detail:
+            raise HTTPException(404,'Группа не найдена.')
+        group,members = detail
+        return render(request,'duplicate_group.html',group=group,members=members)
+
+    @app.post('/duplicates/{group_id}')
+    async def duplicate_group_action(request: Request, group_id: int):
+        session = owner(request)
+        data = await form(request)
+        csrf(request,data)
+        try:
+            group = await run_in_threadpool(vacancy_duplicates.correct_group,session['telegram_id'],group_id,
+                                            data.get('action',''),int(data.get('target','')))
+        except (ValueError,PermissionError,OverflowError) as exc:
+            raise HTTPException(400,str(exc)) from None
+        return RedirectResponse(f'/duplicates/{group}',status_code=303)
 
     def source_fields(data):
         keys = ('batch_size','max_items','overlap_days','overlap_limit','timeout_ms','delay_seconds')
