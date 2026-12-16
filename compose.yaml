@@ -2,19 +2,26 @@ name: labor-market-system
 
 services:
   database:
-    image: postgres:17.6-alpine3.22
+    image: labor-market-system-database:local
+    build:
+      context: .
+      dockerfile: Dockerfile.database
     restart: unless-stopped
+    stop_grace_period: 60s
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+      DIAGNOSTICS_DIR: /app/diagnostics
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
+      - diagnostics:/app/diagnostics
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
-      interval: 5s
-      timeout: 5s
-      retries: 20
+      test: ["CMD", "python3", "-m", "database.service_monitor", "database", "--health"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 5m
 
   bot:
     image: labor-market-system-bot:local
@@ -22,6 +29,7 @@ services:
       context: .
       dockerfile: Dockerfile.bot
     restart: unless-stopped
+    stop_grace_period: 20s
     depends_on:
       database:
         condition: service_healthy
@@ -34,12 +42,22 @@ services:
       ADMIN_MINIAPP_URL: ${ADMIN_MINIAPP_URL:-}
       ADMIN_ALLOWED_HOSTS: ${ADMIN_ALLOWED_HOSTS:-localhost,127.0.0.1}
       TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP:-127.0.0.1}
+      DIAGNOSTICS_DIR: /app/diagnostics
     ports:
       - "127.0.0.1:${ADMIN_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-m", "database.service_monitor", "bot", "--health"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 5m
+    volumes:
+      - diagnostics:/app/diagnostics
 
   parser:
     image: labor-market-system-parser:local
     restart: unless-stopped
+    stop_grace_period: 20s
     command: ["--worker"]
     build:
       context: .
@@ -51,7 +69,18 @@ services:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
       TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
       TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      DIAGNOSTICS_DIR: /app/diagnostics
+    healthcheck:
+      test: ["CMD", "python", "-m", "parsers.supervisor", "--health"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 5m
     volumes:
       - ./parsers/models:/app/parsers/models:ro
       - ./state:/app/state
       - ./.artifacts:/app/.artifacts
+      - diagnostics:/app/diagnostics
+
+volumes:
+  diagnostics:

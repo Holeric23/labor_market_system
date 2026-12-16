@@ -12,6 +12,7 @@ from pathlib import Path
 from parsers.telegram_auth import TelegramLogin, LoginError
 
 
+from database.diagnostics import log_error, log_event
 from database.parser_auth import shared_proof
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,14 @@ class LoginServer:
                 try: self.wfile.write(body)
                 except (BrokenPipeError,ConnectionResetError) as exc:
                     logger.warning('Login response connection lost: %s',type(exc).__name__)
+
+            def do_GET(self):
+                if self.path != '/health' or self.client_address[0] != '127.0.0.1':
+                    return self.reply(404,{'ok':False})
+                ready = threading.Event()
+                outer.loop.call_soon_threadsafe(ready.set)
+                ok = ready.wait(1)
+                self.reply(200 if ok else 503,{'ok':ok})
 
             def do_POST(self):
                 if self.path != '/internal/parser-login':
@@ -80,11 +89,11 @@ class LoginServer:
                     logger.warning('Parser login rejected: action=%s reason=%s',action,str(exc))
                     return self.reply(200,{'ok':False,'error':str(exc)})
                 except TimeoutError:
-                    logger.warning('Parser login timed out: action=%s timeout_seconds=45',action)
+                    log_event(logger,'Parser login timed out',level=logging.WARNING,action=action,timeout_seconds=45)
                     future.cancel()
                     return self.reply(200,{'ok':False,'error':'Telegram не ответил вовремя. Обновите состояние входа.'})
                 except Exception as exc:
-                    logging.getLogger(__name__).warning('Parser login action %s failed: %s',action,type(exc).__name__)
+                    log_error(logger,'Parser login action failed',exc,action=action)
                     return self.reply(200,{'ok':False,'error':'Не удалось выполнить вход. Попробуйте позже.'})
 
         self.http = ThreadingHTTPServer(address,Handler)

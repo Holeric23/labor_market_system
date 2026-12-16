@@ -7,10 +7,15 @@ services:
       TRUSTED_PROXY_IP: "${ADMIN_PROXY_ADDRESS:-172.29.240.2}"
     networks: [default, admin-proxy]
   https:
-    image: caddy:2.10.2-alpine
+    image: labor-market-system-https:local
+    build:
+      context: .
+      dockerfile: Dockerfile.https
     restart: unless-stopped
+    stop_grace_period: 20s
     environment:
       ADMIN_DOMAIN: "${ADMIN_DOMAIN:?Set ADMIN_DOMAIN}"
+      DIAGNOSTICS_DIR: /app/diagnostics
     ports:
       - "80:80"
       - "443:443"
@@ -18,6 +23,13 @@ services:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - https_data:/data
       - https_config:/config
+      - diagnostics:/app/diagnostics
+    healthcheck:
+      test: ["CMD", "python3", "-m", "database.service_monitor", "https", "--health"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 5m
     depends_on: [bot]
     networks:
       admin-proxy:

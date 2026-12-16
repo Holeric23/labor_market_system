@@ -1,4 +1,5 @@
 """Mini App: owner-only administration, with no public vacancy catalogue."""
+import json
 import secrets
 import logging
 from datetime import datetime, timezone
@@ -17,7 +18,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from bot.miniapp import sessions, parser_auth
 from bot.miniapp.telegram_auth import TelegramAdminAuth
 from database.repository import Repository
-from database import collection, vacancy_duplicates
+from database import collection, diagnostics, vacancy_duplicates
 from database.diagnostics import log_error
 from database.client import ClientRepository, DOCUMENT_LABELS
 
@@ -49,10 +50,12 @@ def create_app(settings):
 
     @app.middleware('http')
     async def security(request, call_next):
-        request.state.session = await run_in_threadpool(sessions.get, request.cookies.get(COOKIE))
         path, method = request.url.path, request.method
+        request.state.session = None
+        if (path, method) != ('/live','GET'):
+            request.state.session = await run_in_threadpool(sessions.get, request.cookies.get(COOKIE))
         public = ((path == '/miniapp' and method in ('GET','POST')) or
-                  (path in ('/','/health') and method == 'GET') or
+                  (path in ('/','/health','/live') and method == 'GET') or
                   (path.startswith('/static/') and method in ('GET','HEAD')))
         if public:
             response = await call_next(request)
@@ -120,6 +123,10 @@ def create_app(settings):
         if (not session or not secrets.compare_digest(supplied.encode(),session['csrf'].encode()) or
                 (origin and origin != 'null' and origin.rstrip('/') != str(request.base_url).rstrip('/'))):
             raise HTTPException(403, 'Проверка безопасности не пройдена.')
+
+    @app.get('/live')
+    async def liveness():
+        return {'status':'ok'}
 
     @app.get('/health')
     def health():
@@ -326,6 +333,22 @@ def create_app(settings):
         except (ValueError,PermissionError,OverflowError) as exc:
             raise HTTPException(400,str(exc)) from None
         return RedirectResponse(f'/duplicates/{group}',status_code=303)
+
+    @app.get('/diagnostics')
+    def diagnostic_journal(request: Request, component: str = '', level: str = '', download: bool = False):
+        owner(request)
+        if ((component and component not in diagnostics.COMPONENTS) or
+                (level and level not in diagnostics.LEVELS)):
+            raise HTTPException(400,'Неизвестный фильтр журнала.')
+        events = diagnostics.recent(component,level)
+        if download:
+            body = ''.join(json.dumps(event,ensure_ascii=False)+'\n' for event in events)
+            return Response(body,media_type='application/x-ndjson',headers={
+                'Content-Disposition':'attachment; filename="diagnostics.jsonl"',
+            })
+        return render(request,'diagnostics.html',events=events,component=component,level=level,
+                      components=diagnostics.COMPONENTS,levels=diagnostics.LEVELS,limit=diagnostics.DISPLAY_LIMIT,
+                      download='/diagnostics?'+urlencode({'component':component,'level':level,'download':1}))
 
     def source_fields(data):
         keys = ('batch_size','max_items','overlap_days','overlap_limit','timeout_ms','delay_seconds')

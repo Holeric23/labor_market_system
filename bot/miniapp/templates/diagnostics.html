@@ -1,0 +1,52 @@
+{% extends 'base.html' %}
+{% block title %}Диагностика{% endblock %}
+{% block content %}
+<h1>Диагностика</h1>
+<section class="panel">
+  <form method="get" action="/diagnostics">
+    <label>Компонент
+      <select name="component">
+        <option value="">Все</option>
+        {% for key, name in components.items() %}
+        <option value="{{ key }}"{% if key == component %} selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Уровень
+      <select name="level">
+        <option value="">Все</option>
+        {% for key, name in levels.items() %}
+        <option value="{{ key }}"{% if key == level %} selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button>Показать</button>
+  </form>
+  <p>До {{ limit }} последних событий. Время в UTC.</p>
+  {% if events %}<p><a href="{{ download }}" download>Скачать журнал (JSONL)</a></p>{% endif %}
+</section>
+{% set reasons = {
+  'login_api_unavailable':'Внутренний API парсера не отвечает',
+  'database_heartbeat_stale':'Парсер не подтверждает связь с PostgreSQL',
+  'database_unavailable':'Нет связи с PostgreSQL, сервис ждёт восстановления базы',
+  'bot_http_unavailable':'Приложение бота не отвечает',
+  'postgres_query_failed':'PostgreSQL не выполнил контрольный запрос',
+  'caddy_http_unavailable':'Внутренний HTTP-интерфейс Caddy не отвечает',
+  'process_exited':'Процесс завершился'
+} %}
+{% for event in events %}
+<section class="panel">
+  <p>{{ event.time[:19].replace('T', ' ') }} · {{ components[event.component] }} · {{ levels.get(event.level,event.level) }}</p>
+  <strong>{{ event.operation }}</strong>
+  {% if event.reason %}<p>{{ reasons.get(event.reason,event.reason) }}</p>{% endif %}
+  {% if event.error %}<p>{{ event.error }}{% if event.cause %} · {{ event.cause }}{% endif %}{% if event.action %} · {{ event.action }}{% endif %}</p>{% endif %}
+  {% if event.source_id %}<p>Источник №{{ event.source_id }}{% if event.job_id %} · Задание {{ event.job_id }}{% endif %}</p>{% endif %}
+  {% if event.exit_code is defined %}<p>Код выхода {{ event.exit_code }}</p>{% endif %}
+  {% if event.sqlstate %}<p>{{ event.severity }} · SQLSTATE {{ event.sqlstate }}</p>{% endif %}
+  {% if event.category %}<p>Компонент Caddy {{ event.category }}{% if event.http_status %} · HTTP {{ event.http_status }}{% endif %}</p>{% endif %}
+  {% if event.location %}<details><summary>Место ошибки</summary><pre class="original">{{ event.location }}</pre></details>{% endif %}
+</section>
+{% else %}
+<p>Событий по этому фильтру пока нет.</p>
+{% endfor %}
+{% endblock %}

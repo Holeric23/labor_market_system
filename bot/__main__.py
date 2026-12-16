@@ -10,11 +10,13 @@ from bot.miniapp.app import create_app
 from bot.renewals import send_renewal_notices
 from bot.telegram import make_router
 from database.migrate import migrate
+from database.diagnostics import configure, log_error
 from database.repository import Repository
 
 
 async def main():
     logging.basicConfig(level=logging.INFO)
+    configure('bot')
     settings = Settings.load()
     await asyncio.to_thread(migrate)
     if settings.owner_ids:
@@ -45,4 +47,8 @@ async def main():
 
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except Exception as exc:
+        log_error(logging.getLogger(__name__),'Bot process stopped',exc)
+        raise SystemExit(1) from None

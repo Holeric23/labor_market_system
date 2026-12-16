@@ -2,6 +2,8 @@
 import argparse
 import asyncio
 import logging
+import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -10,7 +12,7 @@ from psycopg.types.json import Jsonb
 from database.connection import connect
 from database.migrate import migrate
 from database import collection
-from database.diagnostics import log_error
+from database.diagnostics import configure, log_error
 
 logger = logging.getLogger(__name__)
 from parsers.adapters import batches
@@ -93,7 +95,7 @@ async def run_source(source, mode, inference, job_id=None):
                 type(exc).__name__ in SESSION_LOSS_ERRORS or error in
                 ('Не создана отдельная Telegram-сессия парсера','Telegram-сессия парсера не авторизована')):
             collection.heartbeat('disconnected')
-        log_error(logger,'Parser collection failed',exc)
+        log_error(logger,'Parser collection failed',exc,source_id=source['id'],job_id=str(job_id or ''))
         logging.error('Parser failed: %s',error)
         with connect() as con:
             con.execute("UPDATE parser_runs SET state='failed',finished_at=now(),inserted_count=%s,error=%s WHERE id=%s", (total,error,run_id))
@@ -113,10 +115,12 @@ def _job_error(job_id):
         return row['error'] if row and row['error'] else 'Источник изменён или сбор не выполнен'
 
 
-def _pulse(stop):
+def _pulse(stop, path):
     while not stop.is_set():
         try:
             collection.heartbeat()
+            if path is not None:
+                path.write_text(str(time.monotonic()),encoding='ascii')
         except Exception as exc:
             log_error(logger,'Could not update worker status',exc)
         stop.wait(15)
@@ -130,7 +134,8 @@ def worker():
             logging.error('Another parser executor is already running')
             return 1
         stop = threading.Event()
-        pulse = threading.Thread(target=_pulse,args=(stop,),daemon=True)
+        pulse_path = os.environ.get('PARSER_PULSE_FILE')
+        pulse = threading.Thread(target=_pulse,args=(stop,Path(pulse_path) if pulse_path else None),daemon=True)
         login_server = None
         try:
             from parsers.telegram_auth_service import start_login_server
@@ -180,7 +185,7 @@ def worker():
                             del inference
                         collection.finish_job(job['id'],ok,None if ok else _job_error(job['id']))
                     except Exception as exc:
-                        log_error(logger,'Collection job failed',exc)
+                        log_error(logger,'Collection job failed',exc,source_id=job['source']['id'],job_id=str(job['id']))
                         collection.finish_job(job['id'],False,type(exc).__name__)
                 except Exception as exc:
                     needs_recovery = True
@@ -200,6 +205,7 @@ def worker():
 
 def main(argv=None):
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+    configure('parser')
     # Keep third-party transport details out of the application diagnostics.
     logging.getLogger('telethon').setLevel(logging.WARNING)
     logging.info('Parser process starting')
@@ -242,4 +248,8 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        log_error(logger,'Parser process stopped',exc)
+        sys.exit(1)

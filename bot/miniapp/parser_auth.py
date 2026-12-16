@@ -6,6 +6,7 @@ import urllib.error
 import urllib.request
 
 from database.parser_auth import shared_proof
+from database.diagnostics import log_event
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ def request(action, actor, value=''):
         return result
     except (ValueError,UnicodeError,OSError,urllib.error.URLError) as exc:
         # Exception messages and HTTP bodies can contain credentials. Log types only.
-        logger.warning('Parser login transport failed: action=%s error=%s http_status=%s cause=%s',
-                       action,type(exc).__name__,exc.code if isinstance(exc,urllib.error.HTTPError) else None,
-                       type(exc.reason).__name__ if isinstance(exc,urllib.error.URLError) else None)
+        log_event(logger,'Parser login transport failed',level=logging.WARNING,action=action,error=type(exc).__name__,
+                  http_status=exc.code if isinstance(exc,urllib.error.HTTPError) else None,
+                  cause=type(exc.reason).__name__ if isinstance(exc,urllib.error.URLError) else None)
         return {'ok':False,'error':'Не удаётся связаться с парсером. Проверьте контейнер парсера.'}

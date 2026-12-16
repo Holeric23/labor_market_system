@@ -1,0 +1,7 @@
+FROM caddy:2.10.2-alpine
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/app
+RUN apk add --no-cache python3 && install -d -o 10001 -g 10001 -m 0750 /app/diagnostics
+COPY database/__init__.py database/diagnostics.py database/supervisor.py database/service_monitor.py database/
+ENTRYPOINT ["python3", "-m", "database.service_monitor", "https"]
+CMD []

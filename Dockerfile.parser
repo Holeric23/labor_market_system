@@ -6,8 +6,9 @@ COPY requirements-parser.txt ./
 RUN python -m pip install --no-cache-dir -r requirements-parser.txt && python -m pip check
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers
 RUN python -m playwright install --with-deps chromium
+RUN install -d -o 10001 -g 10001 -m 0750 /app/diagnostics
 COPY database/ database/
 COPY parsers/ parsers/
 USER 10001:10001
-ENTRYPOINT ["python", "-m", "parsers"]
+ENTRYPOINT ["python", "-m", "parsers.supervisor"]
 CMD ["--due"]

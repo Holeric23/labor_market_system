@@ -25,7 +25,7 @@ finish() {
         printf 'Ошибка запуска. Восстанавливаю прежние сервисы приложения.\n' >&2
         # Compose may already have removed the former containers. Recreate
         # from their actual images and the manifests saved before git pull.
-        for service in parser bot; do
+        for service in database parser bot https; do
             if [[ -v "old_tags[$service]" ]]; then
                 if ! docker compose --project-directory "$PWD" -f "$backup/compose.yaml" \
                     -f "$backup/compose.server.yaml" -f "$backup/images.yaml" \
@@ -69,7 +69,7 @@ main() {
     cp -- compose.yaml compose.server.yaml "$backup/"
     printf 'services:\n' > "$backup/images.yaml"
     local service container image tag
-    for service in parser bot; do
+    for service in database parser bot https; do
         container=$(compose ps --status running --quiet "$service")
         if [[ -n "$container" ]]; then
             image=$(docker inspect --format '{{.Image}}' "$container")
@@ -82,10 +82,10 @@ main() {
 
     git pull --ff-only
     compose config --quiet
-    compose build parser bot
+    compose build database parser bot https
 
     switching=1
-    compose up -d --no-build --wait --wait-timeout 120
+    compose up -d --no-build --wait --wait-timeout 330
     wait_for_apps || { printf 'Бот или парсер не прошёл проверку готовности.\n' >&2; return 1; }
     switching=0
     printf 'Обновление завершено: %s\n' "$(git rev-parse --short HEAD)"

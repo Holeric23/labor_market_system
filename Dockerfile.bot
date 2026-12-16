@@ -3,8 +3,9 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 APP_HOME=/app
 COPY requirements-bot.txt ./
 RUN python -m pip install --no-cache-dir -r requirements-bot.txt && python -m pip check
+RUN install -d -o 10001 -g 10001 -m 0750 /app/diagnostics
 COPY database/ database/
 COPY bot/ bot/
 USER 10001:10001
 EXPOSE 8000
-CMD ["python", "-m", "bot"]
+CMD ["python", "-m", "database.service_monitor", "bot"]

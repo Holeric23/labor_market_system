@@ -1,3 +1,15 @@
+{
+	log default {
+		output stderr
+		format json
+	}
+}
+
+http://:2020 {
+	bind 127.0.0.1
+	respond /health 200
+}
+
 {$ADMIN_DOMAIN} {
 	reverse_proxy bot:8000
 }
